@@ -208,10 +208,12 @@ String asciiOnly(const String &in) {
 }
 
 void setStatus(const String &s) {
+  bool changed;
   xSemaphoreTake(dataLock, portMAX_DELAY);
+  changed = netStatus != s;
   netStatus = s;
   xSemaphoreGive(dataLock);
-  dirty = true;
+  if (changed) dirty = true;
 }
 
 // ============================================================
@@ -1482,8 +1484,20 @@ void loop() {
   updateScreenPower();
 
   if (screenOn) {
-    uint32_t every = (screen == ALARM || millis() < toastUntil + 100) ? 150 : (screen == SET ? 120 : (screen == DIAG ? 2000 : 1000));
-    if (dirty || now - lastDrawMs >= every) render();
+    // Redraw only when something visible changed: every full-screen push competes
+    // with the display's own refresh for memory bandwidth and can cause flicker.
+    static int lastMinute = -1;
+    static bool toastShown = false;
+    struct tm tnow;
+    if (timeValid(tnow) && tnow.tm_min != lastMinute) { lastMinute = tnow.tm_min; dirty = true; }
+    bool toastNow = millis() < toastUntil;
+    if (toastShown && !toastNow) dirty = true;
+    toastShown = toastNow;
+    uint32_t every = 0;                                  // 0 = only when dirty
+    if (screen == ALARM) every = 450;
+    else if (screen == HOME && tRunning && !tPaused) every = 1000;
+    else if (screen == DIAG) every = 5000;
+    if (dirty || (every && now - lastDrawMs >= every)) render();
   }
   delay(15);
 }
