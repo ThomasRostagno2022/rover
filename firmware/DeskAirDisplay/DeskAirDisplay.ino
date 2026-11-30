@@ -637,12 +637,25 @@ void netTask(void *) {
   uint32_t nextWeather = 0, claudeRetryAt = 0;
   int lastClaudeHourKey = -1;
 
+  uint32_t wifiStart = millis(), lastRetry = millis();
   for (;;) {
-    if (WiFi.status() != WL_CONNECTED) {
-      setStatus("Connecting to Wi-Fi...");
+    wl_status_t ws = WiFi.status();
+    if (ws != WL_CONNECTED) {
+      uint32_t waited = millis() - wifiStart;
+      if (waited < 20000) setStatus("Connecting to Wi-Fi \"" + cfgSsid + "\"...");
+      else if (ws == WL_NO_SSID_AVAIL) setStatus("Can't find \"" + cfgSsid + "\" (needs 2.4 GHz). Hold the screen 5 s for setup.");
+      else if (ws == WL_CONNECT_FAILED) setStatus("Wi-Fi refused the password. Hold the screen 5 s for setup.");
+      else setStatus("Can't join \"" + cfgSsid + "\". Hold the screen 5 s for setup.");
+      if (waited > 20000 && millis() - lastRetry > 30000) {
+        Serial.printf("Wi-Fi status %d, retrying\n", (int)ws);
+        WiFi.disconnect();
+        WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
+        lastRetry = millis();
+      }
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
+    wifiStart = millis();
     if (!timeStarted) {
       configTzTime(TZ_INFO, "pool.ntp.org", "time.nist.gov");
       timeStarted = true;
@@ -1060,6 +1073,12 @@ void pollTouch() {
   if (down) { tX = tp.x; tY = tp.y; }
   if (down && !tDown) { tDown = true; tDownMs = now; tLongFired = false; }
   if (down && tDown && !tLongFired && now - tDownMs > 800) { tLongFired = true; tTapPending = false; onTouchLong(tX, tY); }
+  if (down && tDown && screen == HOME && now - tDownMs > 5000) {
+    // hold anywhere for 5 s: restart into the phone setup screen
+    prefs.begin("deskair", false); prefs.putBool("portal", true); prefs.end();
+    toast("Opening setup..."); render(); delay(600);
+    ESP.restart();
+  }
   if (!down && tDown) {
     tDown = false;
     if (!tLongFired) {
@@ -1184,7 +1203,7 @@ void startPortal() {
   frame.drawString("2. A setup page should open. If not, go to 192.168.4.1", 40, 290);
   frame.drawString("3. Enter your Wi-Fi and Claude API key, then Save.", 40, 340);
   frame.setTextColor(COL_MUTED);
-  frame.drawString("To come back here later: hold the knob down while plugging in.", 40, 410);
+  frame.drawString("To come back here later: hold the screen for 5 seconds.", 40, 410);
   frame.pushSprite(0, 0);
   Serial.println("Setup portal running");
 }
@@ -1228,7 +1247,10 @@ void setup() {
   cfgModel = prefs.getString("model", DEFAULT_MODEL);
   prefs.end();
 
-  bool holdForSetup = haveKnob && !knob.digitalRead(SS_SWITCH);
+  bool portalFlag = false;
+  prefs.begin("deskair", false); portalFlag = prefs.getBool("portal", false); if (portalFlag) prefs.remove("portal"); prefs.end();
+  lgfx::touch_point_t bootTp;
+  bool holdForSetup = portalFlag || (haveKnob && !knob.digitalRead(SS_SWITCH)) || gfx.getTouch(&bootTp, 1) > 0;
   if (cfgSsid.length() == 0 || holdForSetup) { startPortal(); return; }
 
   xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
