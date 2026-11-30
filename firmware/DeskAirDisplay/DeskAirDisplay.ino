@@ -848,7 +848,7 @@ void drawSet() {
   frame.drawString(b, cx, cy - 6);
   frame.setTextSize(1);
   frame.setFont(&fonts::FreeSans12pt7b); frame.setTextColor(COL_MUTED);
-  frame.drawString(setMin == 0 ? "turn to set" : String(setMin) + (setMin == 1 ? " minute" : " minutes"), cx, cy + 62);
+  frame.drawString(setMin == 0 ? (haveKnob ? "turn or tap + to set" : "tap + or a preset") : String(setMin) + (setMin == 1 ? " minute" : " minutes"), cx, cy + 62);
   const int presets[5] = { 5, 10, 15, 25, 45 };
   for (int i = 0; i < 5; i++) {
     int px = 240 + i * 80;
@@ -857,8 +857,20 @@ void drawSet() {
     frame.setTextColor(on ? COL_INK : COL_MUTED);
     frame.drawString(String(presets[i]), px, 401);
   }
+  // touch buttons: minus, plus, cancel
+  frame.setFont(&fonts::FreeSansBold24pt7b);
+  for (int i = 0; i < 2; i++) {
+    int bx = i ? 630 : 170;
+    frame.drawCircle(bx, cy, 40, COL_LINE); frame.drawCircle(bx, cy, 39, COL_LINE);
+    frame.setTextColor(COL_INK);
+    frame.drawString(i ? "+" : "-", bx, cy - 2);
+  }
+  frame.setFont(&fonts::FreeSans12pt7b); frame.setTextColor(COL_MUTED);
+  frame.setTextDatum(textdatum_t::middle_left);
+  frame.drawString("< Cancel", 28, 40);
+  frame.setTextDatum(textdatum_t::middle_center);
   frame.setFont(&fonts::FreeSans9pt7b); frame.setTextColor(COL_MUTED);
-  frame.drawString("Press to start  -  Hold to cancel", cx, 448);
+  frame.drawString(haveKnob ? "Tap the dial or press the knob to start  -  Hold to cancel" : "Tap the dial to start  -  Hold to cancel", cx, 448);
 }
 
 void drawAlarm() {
@@ -1005,12 +1017,60 @@ void pollKnob() {
   if (clickPending && now - clickMs >= 320) { clickPending = false; onPress(); }
 }
 
+// Touch: tap, double-tap and long-press, mapped to the same actions as the knob.
+const int PRESETS[5] = { 5, 10, 15, 25, 45 };
+bool tDown = false, tLongFired = false, tTapPending = false;
+uint32_t tDownMs = 0, tTapMs = 0;
+int tX = 0, tY = 0, tTapX = 0, tTapY = 0;
+
+bool inRect(int x, int y, int x0, int y0, int w, int h) { return x >= x0 && x < x0 + w && y >= y0 && y < y0 + h; }
+
+void setTimerMinutes(int m) { setMin = constrain(m, 0, 120); setIdleMs = millis(); dirty = true; }
+
+void onTap(int x, int y) {
+  if (wakeOnly()) return;
+  if (screen == ALARM) { stopAlarm(); return; }
+  if (screen == SET) {
+    if (inRect(x, y, 0, 0, 200, 80)) { cancelTimer(); return; }                      // Cancel
+    for (int i = 0; i < 5; i++)
+      if (inRect(x, y, 240 + i * 80 - 36, 378, 72, 46)) { setTimerMinutes(PRESETS[i]); return; }
+    if ((x - 170) * (x - 170) + (y - 205) * (y - 205) < 48 * 48) { setTimerMinutes(setMin - 1); return; }  // minus
+    if ((x - 630) * (x - 630) + (y - 205) * (y - 205) < 48 * 48) { setTimerMinutes(setMin + 1); return; }  // plus
+    if ((x - 400) * (x - 400) + (y - 205) * (y - 205) < 150 * 150) { startTimer(); return; }               // dial
+    return;
+  }
+  // HOME
+  if (tRunning && inRect(x, y, 476, 20, 170, 60)) { tPaused = !tPaused; toast(tPaused ? "Paused" : "Resumed"); return; }
+  if (y < 98 && !tRunning) { screen = SET; setIdleMs = millis(); dirty = true; return; }
+}
+
+void onTouchLong(int x, int y) {
+  if (wakeOnly()) return;
+  if (screen == ALARM) { stopAlarm(); return; }
+  if (screen == SET || (tRunning && inRect(x, y, 476, 20, 170, 60))) cancelTimer();
+}
+
 void pollTouch() {
   static uint32_t last = 0;
-  if (millis() - last < 60) return;
-  last = millis();
+  uint32_t now = millis();
+  if (now - last < 30) return;
+  last = now;
   lgfx::touch_point_t tp;
-  if (gfx.getTouch(&tp, 1)) { if (!screenOn) dirty = true; lastInteractMs = millis(); }
+  bool down = gfx.getTouch(&tp, 1) > 0;
+  if (down) { tX = tp.x; tY = tp.y; }
+  if (down && !tDown) { tDown = true; tDownMs = now; tLongFired = false; }
+  if (down && tDown && !tLongFired && now - tDownMs > 800) { tLongFired = true; tTapPending = false; onTouchLong(tX, tY); }
+  if (!down && tDown) {
+    tDown = false;
+    if (!tLongFired) {
+      // a double-tap on Claude's panel asks for a new note; everything else acts at once
+      bool onPanel = screen == HOME && screenOn && tY > 150;
+      if (!onPanel) onTap(tX, tY);
+      else if (tTapPending && now - tTapMs < 350) { tTapPending = false; onDoublePress(); }
+      else { tTapPending = true; tTapMs = now; tTapX = tX; tTapY = tY; }
+    }
+  }
+  if (tTapPending && now - tTapMs >= 350) { tTapPending = false; onTap(tTapX, tTapY); }
 }
 
 // ============================================================
