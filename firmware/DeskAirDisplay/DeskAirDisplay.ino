@@ -43,6 +43,9 @@
 #include "esp_random.h"
 #include "esp_heap_caps.h"
 #include "LGFX_CrowPanel43.h"
+#if __has_include("secrets.h")
+#include "secrets.h"   // optional, see secrets.example.h
+#endif
 
 // ============================================================
 // Settings you might want to change
@@ -1441,6 +1444,12 @@ void setup() {
   cfgKey = prefs.getString("key", "");
   cfgModel = prefs.getString("model", DEFAULT_MODEL);
   prefs.end();
+#ifdef SECRET_WIFI_SSID
+  // values from secrets.h fill in anything the phone setup hasn't saved
+  if (cfgSsid.length() == 0) { cfgSsid = SECRET_WIFI_SSID; cfgPass = SECRET_WIFI_PASSWORD; }
+  if (cfgKey.length() == 0) cfgKey = SECRET_CLAUDE_KEY;
+  Serial.println("Using settings from secrets.h where none were saved");
+#endif
 
   bool portalFlag = false;
   prefs.begin("deskair", false); portalFlag = prefs.getBool("portal", false); if (portalFlag) prefs.remove("portal"); prefs.end();
