@@ -1301,6 +1301,25 @@ String htmlEscape(const String &s) {
   return o;
 }
 
+String scanList;   // networks the display can see (all 2.4 GHz: this chip has no 5 GHz radio)
+
+void scanNetworks() {
+  int n = WiFi.scanNetworks();
+  scanList = "";
+  String seen = "|";
+  for (int i = 0; i < n; i++) {
+    String name = WiFi.SSID(i);
+    if (!name.length() || seen.indexOf("|" + name + "|") >= 0) continue;
+    seen += name + "|";
+    int rssi = WiFi.RSSI(i);
+    const char *bars = rssi > -60 ? "strong" : rssi > -72 ? "good" : rssi > -82 ? "weak" : "very weak";
+    String esc = htmlEscape(name);
+    scanList += "<li><a href='#' onclick=\"document.getElementsByName('ssid')[0].value=this.dataset.n;return false\" data-n=\"" + esc + "\">" + esc + "</a> <small>" + bars + "</small></li>";
+  }
+  Serial.printf("Wi-Fi scan: %d networks\n", n);
+  WiFi.scanDelete();
+}
+
 void handleRoot() {
   String page =
     "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -1308,6 +1327,8 @@ void handleRoot() {
     "label{display:block;margin-top:14px;font-weight:600}input{width:100%;padding:10px;font-size:16px;box-sizing:border-box}"
     "button{margin-top:20px;padding:12px 18px;font-size:16px}small{color:#666}</style>"
     "<h2>Desk Air setup</h2><form method=post action=/save>"
+    "<p><b>Networks this display can see</b><br><small>It only sees 2.4 GHz networks, so if yours is listed, it will work. Tap one to fill in the name.</small></p>"
+    "<ul>" + (scanList.length() ? scanList : String("<li><small>None found - move closer to the router</small></li>")) + "</ul>"
     "<label>Wi-Fi name (2.4 GHz)</label><input name=ssid value=\"" + htmlEscape(cfgSsid) + "\" required>"
     "<label>Wi-Fi password</label><input name=pass type=password placeholder='" + String(cfgPass.length() ? "leave blank to keep" : "") + "'>"
     "<label>Claude API key</label><input name=key type=password placeholder='" + String(cfgKey.length() ? "saved - leave blank to keep" : "sk-ant-...") + "'>"
@@ -1333,7 +1354,8 @@ void startPortal() {
   char pw[9];
   snprintf(pw, sizeof pw, "%08lu", (unsigned long)(esp_random() % 100000000UL));
   apPass = pw;
-  WiFi.mode(WIFI_AP);
+  WiFi.mode(WIFI_AP_STA);
+  scanNetworks();
   WiFi.softAP("DeskAir-Setup", apPass.c_str());
   dns = new DNSServer();
   dns->start(53, "*", WiFi.softAPIP());
