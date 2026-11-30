@@ -133,7 +133,7 @@ String recentNotes[3];
 String netStatus = "Starting...";
 
 // --- timer ---
-enum Screen { HOME, SET, ALARM, SETUP_PORTAL };
+enum Screen { HOME, SET, ALARM, SETUP_PORTAL, DIAG };
 Screen screen = HOME;
 int setMin = 10;
 bool tRunning = false, tPaused = false;
@@ -211,6 +211,57 @@ void setStatus(const String &s) {
   dirty = true;
 }
 
+// ============================================================
+// Error codes (see firmware/README.md for the full table)
+// ============================================================
+static const char *FW_VERSION = "1.4";
+String eWifi, eNet, eTime, eWeather, eClaude, eHw, eCo2, eKnob;
+int wifiReason = 0;
+int lastWeatherHttp = 0, lastClaudeHttp = 0;
+uint32_t lastWeatherOkMs = 0, lastClaudeOkMs = 0;
+String lastHttpErr, i2cFound;
+int co2ReadFails = 0;
+
+void setErr(String &slot, const String &v) {
+  bool changed = false;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  if (slot != v) { slot = v; changed = true; }
+  xSemaphoreGive(dataLock);
+  if (changed) { Serial.println(v.length() ? "[ERROR] " + v : String("[cleared]")); dirty = true; }
+}
+
+// The one error worth showing on the home screen, most important first.
+String topError() {
+  String out;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  const String *order[] = { &eWifi, &eNet, &eClaude, &eWeather, &eTime, &eHw };
+  for (auto e : order) if (e->length()) { out = *e; break; }
+  xSemaphoreGive(dataLock);
+  return out;
+}
+
+const char *wifiReasonText(int r) {
+  switch (r) {
+    case 2: case 15: case 202: case 204: return "password rejected";
+    case 201: case 211: case 212: return "network not found (2.4 GHz?)";
+    case 210: return "router security not supported (WPA3-only?)";
+    case 200: return "signal lost";
+    case 203: return "router refused the connection";
+    case 205: return "connection failed";
+    case 8: return "left the network";
+    default: return "could not join";
+  }
+}
+String wifiCode(int r) {
+  switch (r) {
+    case 201: case 211: case 212: return "W02";
+    case 2: case 15: case 202: case 204: return "W03";
+    case 210: return "W05";
+    case 200: return "W06";
+    default: return "W04";
+  }
+}
+
 void toast(const String &s) { toastText = s; toastUntil = millis() + 1600; dirty = true; }
 
 // ============================================================
@@ -276,7 +327,8 @@ void scdPoll() {
   uint16_t ready;
   if (!scdRead(0xE4B8, &ready, 1) || (ready & 0x07FF) == 0) return;
   uint16_t w[3];
-  if (!scdRead(0xEC05, w, 3)) return;
+  if (!scdRead(0xEC05, w, 3)) { if (++co2ReadFails == 5) setErr(eCo2, "H11 CO2 sensor not answering - reseat its cables"); return; }
+  if (co2ReadFails) { co2ReadFails = 0; setErr(eCo2, ""); }
   if (w[0] == 0) return;
   air.co2 = w[0];
   float c = -45.0f + 175.0f * w[1] / 65535.0f;
@@ -343,7 +395,7 @@ int httpsRequest(const char *url, bool post, const String &body, const char *api
   cfg.buffer_size = 4096;
   cfg.buffer_size_tx = 2048;
   esp_http_client_handle_t c = esp_http_client_init(&cfg);
-  if (!c) return -1;
+  if (!c) { lastHttpErr = "client init failed"; return -2; }
   if (post) {
     esp_http_client_set_header(c, "content-type", "application/json");
     esp_http_client_set_header(c, "anthropic-version", "2026-10-21");
@@ -351,7 +403,9 @@ int httpsRequest(const char *url, bool post, const String &body, const char *api
     if (beta) esp_http_client_set_header(c, "anthropic-beta", "server-side-fallback-2026-07-01");
   }
   int status = -1;
-  if (esp_http_client_open(c, post ? body.length() : 0) == ESP_OK) {
+  esp_err_t oe = esp_http_client_open(c, post ? body.length() : 0);
+  if (oe != ESP_OK) lastHttpErr = esp_err_to_name(oe);
+  if (oe == ESP_OK) {
     if (post) {
       size_t sent = 0;
       while (sent < body.length()) {
@@ -401,9 +455,14 @@ bool fetchWeather() {
            LAT, LON);
   String resp;
   int st = httpsRequest(url, false, "", nullptr, false, resp);
-  if (st != 200) { Serial.printf("Weather HTTP %d\n", st); return false; }
+  lastWeatherHttp = st;
+  if (st < 0) { setErr(eNet, "N01 Can't reach the internet (" + lastHttpErr + ")"); return false; }
+  setErr(eNet, "");
+  if (st != 200) { setErr(eWeather, "E01 Weather service error (HTTP " + String(st) + ")"); return false; }
   JsonDocument d;
-  if (deserializeJson(d, resp)) return false;
+  if (deserializeJson(d, resp)) { setErr(eWeather, "E02 Weather reply unreadable"); return false; }
+  setErr(eWeather, "");
+  lastWeatherOkMs = millis();
 
   Weather w;
   w.tNow = d["current"]["temperature_2m"] | 0.0f;
@@ -538,7 +597,7 @@ uint16_t parseColor(const char *s) {
 }
 
 bool askClaude() {
-  if (cfgKey.length() == 0) { setStatus("No Claude API key - hold knob at power-on to set up"); return false; }
+  if (cfgKey.length() == 0) { setErr(eClaude, "C01 No Claude API key saved (hold screen 5 s for setup)"); return false; }
 
   static bool fallbackOk = USE_REFUSAL_FALLBACK;
   String ctx = buildContext();
@@ -563,15 +622,24 @@ bool askClaude() {
     setStatus("Asking Claude...");
     int st = httpsRequest("https://api.anthropic.com/v1/messages", true, body, cfgKey.c_str(), fallbackOk, resp);
     Serial.printf("Claude HTTP %d, %u bytes\n", st, resp.length());
+    lastClaudeHttp = st;
+    setStatus("");
 
     if (st == 400 && fallbackOk && resp.indexOf("fallback") >= 0) { fallbackOk = false; continue; }  // retry without it
     if (st != 200) {
       JsonDocument e; deserializeJson(e, resp);
       String msg = e["error"]["message"] | "";
-      if (st == 401) setStatus("Claude: API key rejected (401)");
-      else if (st == 429) setStatus("Claude: rate limited, retrying later");
-      else if (st < 0) setStatus("Claude: no connection");
-      else setStatus("Claude error " + String(st) + (msg.length() ? ": " + msg.substring(0, 60) : ""));
+      String type = e["error"]["type"] | "";
+      String hint = msg.substring(0, 70);
+      if (st < 0) { setErr(eNet, "N01 Can't reach the internet (" + lastHttpErr + ")"); setErr(eClaude, "C08 Claude unreachable"); }
+      else if (st == 401) setErr(eClaude, "C02 API key rejected (401) - re-enter it in setup");
+      else if (st == 403) setErr(eClaude, "C03 API key not allowed (403): " + hint);
+      else if (st == 404) setErr(eClaude, "C04 Model not found (404): check the model name in setup");
+      else if (st == 429) setErr(eClaude, "C05 Rate or spend limit reached (429), retrying later");
+      else if (st == 400 && msg.indexOf("credit") >= 0) setErr(eClaude, "C11 Out of API credit - add credit in the Claude Console");
+      else if (st == 400) setErr(eClaude, "C06 Request rejected (400): " + hint);
+      else if (st == 529 || type == "overloaded_error") setErr(eClaude, "C07 Claude busy (" + String(st) + "), retrying later");
+      else setErr(eClaude, "C07 Claude server error (" + String(st) + "), retrying later");
       Serial.println(resp.substring(0, 400));
       return false;
     }
@@ -581,15 +649,15 @@ bool askClaude() {
     filter["content"][0]["type"] = true;
     filter["content"][0]["text"] = true;
     JsonDocument d;
-    if (deserializeJson(d, resp, DeserializationOption::Filter(filter))) { setStatus("Claude: unreadable reply"); return false; }
+    if (deserializeJson(d, resp, DeserializationOption::Filter(filter))) { setErr(eClaude, "C10 Claude reply unreadable"); return false; }
     String stop = d["stop_reason"] | "";
-    if (stop == "refusal") { setStatus("Claude skipped this hour"); return false; }
+    if (stop == "refusal") { setErr(eClaude, "C09 Claude declined this hour's request"); return false; }
     String text;
     for (JsonObject b : d["content"].as<JsonArray>()) {
       if (String((const char *)(b["type"] | "")) == "text") text = b["text"] | "";
     }
     JsonDocument nd;
-    if (text.length() == 0 || deserializeJson(nd, text)) { setStatus("Claude: reply was not in the expected format"); return false; }
+    if (text.length() == 0 || deserializeJson(nd, text)) { setErr(eClaude, "C10 Claude reply was not in the expected format"); return false; }
 
     Note n;
     n.title = asciiOnly(nd["title"] | "");
@@ -619,6 +687,8 @@ bool askClaude() {
     recentNotes[0] = n.title + " - " + n.body;
     xSemaphoreGive(dataLock);
     setStatus("");
+    setErr(eClaude, ""); setErr(eNet, "");
+    lastClaudeOkMs = millis();
     dirty = true;
     Serial.printf("Note: %s | %s\n", n.title.c_str(), n.body.c_str());
     return true;
@@ -630,6 +700,9 @@ bool askClaude() {
 // Network task (runs alongside the screen)
 // ============================================================
 void netTask(void *) {
+  WiFi.onEvent([](WiFiEvent_t e, WiFiEventInfo_t info) {
+    if (e == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) { wifiReason = info.wifi_sta_disconnected.reason; Serial.printf("Wi-Fi disconnected, reason %d\n", wifiReason); }
+  });
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   WiFi.begin(cfgSsid.c_str(), cfgPass.c_str());
@@ -642,10 +715,12 @@ void netTask(void *) {
     wl_status_t ws = WiFi.status();
     if (ws != WL_CONNECTED) {
       uint32_t waited = millis() - wifiStart;
-      if (waited < 20000) setStatus("Connecting to Wi-Fi \"" + cfgSsid + "\"...");
-      else if (ws == WL_NO_SSID_AVAIL) setStatus("Can't find \"" + cfgSsid + "\" (needs 2.4 GHz). Hold the screen 5 s for setup.");
-      else if (ws == WL_CONNECT_FAILED) setStatus("Wi-Fi refused the password. Hold the screen 5 s for setup.");
-      else setStatus("Can't join \"" + cfgSsid + "\". Hold the screen 5 s for setup.");
+      if (waited < 20000) { setStatus("Connecting to Wi-Fi \"" + cfgSsid + "\"..."); }
+      else {
+        setStatus("");
+        int r = wifiReason ? wifiReason : (ws == WL_NO_SSID_AVAIL ? 201 : 0);
+        setErr(eWifi, wifiCode(r) + " Wi-Fi: " + wifiReasonText(r) + " (reason " + String(r) + ")");
+      }
       if (waited > 20000 && millis() - lastRetry > 30000) {
         Serial.printf("Wi-Fi status %d, retrying\n", (int)ws);
         WiFi.disconnect();
@@ -656,11 +731,17 @@ void netTask(void *) {
       continue;
     }
     wifiStart = millis();
+    if (eWifi.length()) setErr(eWifi, "");
+    static uint32_t timeStartMs = 0;
     if (!timeStarted) {
       configTzTime(TZ_INFO, "pool.ntp.org", "time.nist.gov");
       timeStarted = true;
+      timeStartMs = millis();
       setStatus("");
     }
+    { struct tm tt; bool ok = timeValid(tt);
+      if (!ok && millis() - timeStartMs > 60000) setErr(eTime, "T01 Clock not set: time server unreachable");
+      else if (ok && eTime.length()) setErr(eTime, ""); }
     uint32_t now = millis();
     if (now >= nextWeather) {
       nextWeather = now + (fetchWeather() ? WEATHER_EVERY_MS : 5UL * 60UL * 1000UL);
@@ -841,10 +922,14 @@ void drawHome() {
     frame.setFont(&fonts::FreeSans12pt7b); frame.setTextColor(COL_MUTED);
     frame.drawString(isDnd() ? "Quiet hours - Claude is back at 7 AM" : "Claude's note will appear here", 400, 300);
   }
-  if (status.length()) {
+  String err = topError();
+  if (status.length() || err.length()) {
     frame.setTextDatum(textdatum_t::bottom_left);
-    frame.setFont(&fonts::FreeSans9pt7b); frame.setTextColor(COL_WARN);
-    frame.drawString(status, 36, 456);
+    frame.setFont(&fonts::FreeSans9pt7b);
+    frame.setTextColor(status.length() ? COL_MUTED : COL_WARN);
+    String line = status.length() ? status : err + "   (tap for details)";
+    while (line.length() > 8 && frame.textWidth(line) > 720) line.remove(line.length() - 4);
+    frame.drawString(line, 36, 456);
   }
 }
 
@@ -908,8 +993,78 @@ void drawToast() {
   frame.drawString(toastText, 400, 430);
 }
 
+void drawDiag() {
+  frame.fillScreen(COL_BG);
+  frame.setTextDatum(textdatum_t::top_left);
+  frame.setFont(&fonts::FreeSansBold18pt7b); frame.setTextColor(COL_INK);
+  frame.drawString("Diagnostics", 28, 18);
+  frame.setFont(&fonts::FreeSans9pt7b); frame.setTextColor(COL_MUTED);
+  frame.drawString("firmware " + String(FW_VERSION) + "   up " + String(millis() / 60000) + " min   heap " + String(ESP.getFreeHeap() / 1024) + " KB   PSRAM " + String(ESP.getFreePsram() / 1024) + " KB", 300, 30);
+
+  String ew, en, et, ewe, ec, eh, eco, ek;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  ew = eWifi; en = eNet; et = eTime; ewe = eWeather; ec = eClaude; eh = eHw; eco = eCo2; ek = eKnob;
+  xSemaphoreGive(dataLock);
+  struct tm t; bool tv = timeValid(t);
+  bool wifiOk = WiFi.status() == WL_CONNECTED;
+  auto ago = [](uint32_t ms) -> String { if (!ms) return String("not yet"); return String((millis() - ms) / 60000) + " min ago"; };
+
+  String okWifi = "connecting";
+  if (wifiOk) okWifi = cfgSsid + "   signal " + String(WiFi.RSSI()) + " dBm   " + WiFi.localIP().toString();
+  else if (wifiReason) okWifi = "connecting (last reason " + String(wifiReason) + ")";
+  String okNet = (lastWeatherOkMs || lastClaudeOkMs) ? "reachable" : "not checked yet";
+  String okClock = "waiting for time server";
+  if (tv) { okClock = hour12(t.tm_hour, t.tm_min, true); if (isDnd()) okClock += "   (quiet hours)"; }
+  String okWeather = "updated " + ago(lastWeatherOkMs);
+  if (lastWeatherHttp) okWeather += "   HTTP " + String(lastWeatherHttp);
+  String okClaude = cfgModel + "   last note " + ago(lastClaudeOkMs);
+  if (lastClaudeHttp) okClaude += "   HTTP " + String(lastClaudeHttp);
+  String okCo2 = "warming up";
+  if (air.valid) okCo2 = String(air.co2) + " ppm";
+
+  struct Row { const char *label; String err; String ok; };
+  Row rows[] = {
+    { "Wi-Fi", ew, okWifi },
+    { "Internet", en, okNet },
+    { "Clock", et, okClock },
+    { "Weather", ewe, okWeather },
+    { "Claude", ec, okClaude },
+    { "Screen, touch, speaker", eh, String("OK") },
+    { "CO2 sensor", eco, okCo2 },
+    { "Knob", ek, String("OK") },
+  };
+  int y = 78;
+  for (auto &r : rows) {
+    bool bad = r.err.length() > 0;
+    frame.fillCircle(38, y + 11, 7, bad ? COL_BAD : COL_GOOD);
+    frame.setFont(&fonts::FreeSansBold12pt7b); frame.setTextColor(COL_INK);
+    frame.drawString(r.label, 56, y);
+    frame.setFont(&fonts::FreeSans12pt7b); frame.setTextColor(bad ? COL_WARN : COL_MUTED);
+    String v = bad ? r.err : r.ok;
+    while (v.length() > 8 && frame.textWidth(v) > 470) v.remove(v.length() - 4);
+    frame.drawString(v, 310, y);
+    y += 40;
+  }
+  frame.setFont(&fonts::FreeSans9pt7b); frame.setTextColor(COL_MUTED);
+  frame.drawString("I2C devices: " + i2cFound, 28, y + 4);
+  frame.setTextDatum(textdatum_t::bottom_center);
+  frame.drawString("Tap anywhere to close   -   Hold 5 s for Wi-Fi / API key setup", 400, 470);
+}
+
+void printDiag() {
+  Serial.printf("--- Diagnostics (firmware %s) ---\n", FW_VERSION);
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  const String *all[] = { &eWifi, &eNet, &eTime, &eWeather, &eClaude, &eHw, &eCo2, &eKnob };
+  for (auto e : all) if (e->length()) Serial.println("  " + *e);
+  xSemaphoreGive(dataLock);
+  Serial.printf("  Wi-Fi status %d, last reason %d, RSSI %d, IP %s\n", (int)WiFi.status(), wifiReason, WiFi.RSSI(), WiFi.localIP().toString().c_str());
+  Serial.printf("  Weather HTTP %d, Claude HTTP %d, last HTTP error: %s\n", lastWeatherHttp, lastClaudeHttp, lastHttpErr.c_str());
+  Serial.println("  I2C: " + i2cFound);
+}
+
 void render() {
   if (screen == HOME) drawHome();
+  else if (screen == DIAG) drawDiag();
   else if (screen == SET) drawSet();
   else if (screen == ALARM) drawAlarm();
   drawToast();
@@ -1043,6 +1198,8 @@ void setTimerMinutes(int m) { setMin = constrain(m, 0, 120); setIdleMs = millis(
 void onTap(int x, int y) {
   if (wakeOnly()) return;
   if (screen == ALARM) { stopAlarm(); return; }
+  if (screen == DIAG) { screen = HOME; dirty = true; return; }
+  if (screen == HOME && (y > 420 || (y > 98 && y < 150))) { screen = DIAG; printDiag(); dirty = true; return; }
   if (screen == SET) {
     if (inRect(x, y, 0, 0, 200, 80)) { cancelTimer(); return; }                      // Cancel
     for (int i = 0; i < 5; i++)
@@ -1073,7 +1230,7 @@ void pollTouch() {
   if (down) { tX = tp.x; tY = tp.y; }
   if (down && !tDown) { tDown = true; tDownMs = now; tLongFired = false; }
   if (down && tDown && !tLongFired && now - tDownMs > 800) { tLongFired = true; tTapPending = false; onTouchLong(tX, tY); }
-  if (down && tDown && screen == HOME && now - tDownMs > 5000) {
+  if (down && tDown && (screen == HOME || screen == DIAG) && now - tDownMs > 5000) {
     // hold anywhere for 5 s: restart into the phone setup screen
     prefs.begin("deskair", false); prefs.putBool("portal", true); prefs.end();
     toast("Opening setup..."); render(); delay(600);
@@ -1225,7 +1382,8 @@ void setup() {
   gfx.fillScreen(TFT_BLACK);
   frame.setColorDepth(16);
   frame.setPsram(true);
-  if (!frame.createSprite(800, 480)) Serial.println("ERROR: could not allocate frame buffer (is PSRAM set to OPI?)");
+  bool fbOk = frame.createSprite(800, 480);
+  if (!fbOk) Serial.println("ERROR: could not allocate frame buffer (is PSRAM set to OPI?)");
 
   haveKnob = knob.begin(ADDR_KNOB);
   if (haveKnob) {
@@ -1239,6 +1397,21 @@ void setup() {
 
   scdInit();
   audioInit();
+
+  // hardware check -> error codes
+  for (uint8_t a = 1; a < 127; a++) if (i2cPresent(a)) { char b[8]; snprintf(b, sizeof b, "0x%02X ", a); i2cFound += b; }
+  String hw;
+  if (!i2cPresent(BOARD_CTRL)) hw += "H01 Board controller (0x30) missing - press RESET. ";
+  if (!i2cPresent(ADDR_TOUCH)) hw += "H02 Touch (0x5D) missing - press RESET. ";
+  if (!fbOk) hw += "H03 No screen memory - set Tools > PSRAM to OPI PSRAM. ";
+  if (!haveAudio) hw += "H04 Speaker failed to start - check the function switch. ";
+  hw.trim(); eHw = hw;
+  if (!haveScd) eCo2 = "H10 CO2 sensor not found (0x62) - check its cable";
+  if (!haveKnob) eKnob = "H20 Knob not found (0x36) - check its cable";
+  Serial.println("I2C devices: " + i2cFound);
+  if (eHw.length()) Serial.println("[ERROR] " + eHw);
+  if (eCo2.length()) Serial.println("[info] " + eCo2);
+  if (eKnob.length()) Serial.println("[info] " + eKnob);
 
   prefs.begin("deskair", true);
   cfgSsid = prefs.getString("ssid", "");
@@ -1278,7 +1451,7 @@ void loop() {
   updateScreenPower();
 
   if (screenOn) {
-    uint32_t every = (screen == ALARM || millis() < toastUntil + 100) ? 150 : (screen == SET ? 120 : 1000);
+    uint32_t every = (screen == ALARM || millis() < toastUntil + 100) ? 150 : (screen == SET ? 120 : (screen == DIAG ? 2000 : 1000));
     if (dirty || now - lastDrawMs >= every) render();
   }
   delay(15);
