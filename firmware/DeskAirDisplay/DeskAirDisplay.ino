@@ -1445,10 +1445,10 @@ void setup() {
   cfgModel = prefs.getString("model", DEFAULT_MODEL);
   prefs.end();
 #ifdef SECRET_WIFI_SSID
-  // values from secrets.h fill in anything the phone setup hasn't saved
-  if (cfgSsid.length() == 0) { cfgSsid = SECRET_WIFI_SSID; cfgPass = SECRET_WIFI_PASSWORD; }
-  if (cfgKey.length() == 0) cfgKey = SECRET_CLAUDE_KEY;
-  Serial.println("Using settings from secrets.h where none were saved");
+  // values in secrets.h win over anything saved through the phone setup page
+  cfgSsid = SECRET_WIFI_SSID; cfgPass = SECRET_WIFI_PASSWORD;
+  if (String(SECRET_CLAUDE_KEY).startsWith("sk-ant-") && String(SECRET_CLAUDE_KEY).length() > 20) cfgKey = SECRET_CLAUDE_KEY;
+  Serial.println("Using Wi-Fi settings from secrets.h");
 #endif
 
   bool portalFlag = false;
