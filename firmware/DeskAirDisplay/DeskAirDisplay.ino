@@ -152,6 +152,7 @@ uint8_t currentBacklight = 255;
 String toastText;
 uint32_t toastUntil = 0;
 volatile bool claudeRequested = false;
+volatile bool weatherRequested = false;
 uint32_t lastOnDemandMs = 0;
 
 // shared snapshot for the network task
@@ -748,6 +749,7 @@ void netTask(void *) {
       if (!ok && millis() - timeStartMs > 60000) setErr(eTime, "T01 Clock not set: time server unreachable");
       else if (ok && eTime.length()) setErr(eTime, ""); }
     uint32_t now = millis();
+    if (weatherRequested) { weatherRequested = false; nextWeather = 0; }
     if (now >= nextWeather) {
       nextWeather = now + (fetchWeather() ? WEATHER_EVERY_MS : 5UL * 60UL * 1000UL);
     }
@@ -1399,6 +1401,7 @@ void setup() {
   Serial.begin(115200);
   delay(300);
   Serial.println("\nDesk Air Display starting");
+  Serial.println("Type 'help' in the Serial Monitor for test commands.");
   dataLock = xSemaphoreCreateMutex();
 
   Wire.begin(I2C_SDA, I2C_SCL);
@@ -1464,6 +1467,38 @@ void setup() {
   render();
 }
 
+// Commands typed into the Serial Monitor (115200 baud, line ending "Newline").
+void handleSerial() {
+  static String line;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\n' && c != '\r') { if (line.length() < 40) line += c; continue; }
+    line.trim(); line.toLowerCase();
+    if (!line.length()) continue;
+    Serial.println("> " + line);
+    if (line == "claude" || line == "note") {
+      Serial.println("Asking Claude now (quiet hours ignored for this test)...");
+      claudeRequested = true;
+    } else if (line == "context") {
+      updateSnapshot();
+      Serial.println("--- What Claude receives ---");
+      Serial.println(buildContext());
+      Serial.println("----------------------------");
+    } else if (line == "weather") {
+      Serial.println("Refreshing weather..."); weatherRequested = true;
+    } else if (line == "diag") {
+      printDiag();
+    } else if (line == "chime") {
+      Serial.println(haveAudio ? "Playing chime" : "Speaker not available (H04)"); playChime();
+    } else if (line == "reboot") {
+      Serial.println("Restarting..."); delay(200); ESP.restart();
+    } else {
+      Serial.println("Commands: claude, context, weather, diag, chime, reboot");
+    }
+    line = "";
+  }
+}
+
 void loop() {
   if (screen == SETUP_PORTAL) {
     dns->processNextRequest();
@@ -1472,6 +1507,7 @@ void loop() {
     return;
   }
 
+  handleSerial();
   pollKnob();
   pollTouch();
 
