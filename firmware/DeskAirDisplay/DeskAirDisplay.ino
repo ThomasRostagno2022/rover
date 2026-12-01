@@ -43,6 +43,7 @@
 #include "esp_random.h"
 #include "esp_heap_caps.h"
 #include "LGFX_CrowPanel43.h"
+#include "fonts_vlw.h"          // anti-aliased fonts, built by tools/make_fonts.py
 #if __has_include("secrets.h")
 #include "secrets.h"   // optional, see secrets.example.h
 #endif
@@ -86,6 +87,20 @@ static const int SS_SWITCH = 24, SS_NEOPIX = 6;
 // ============================================================
 LGFX gfx;
 LGFX_Sprite frame(&gfx);
+
+// Smooth (anti-aliased) fonts kept loaded side by side.
+struct SmoothFont { lgfx::PointerWrapper data; lgfx::VLWfont font; bool ok = false; const lgfx::IFont *fallback; };
+SmoothFont fHuge, fBig, fTitle, fBody, fLabel, fMono;
+void loadSmooth(SmoothFont &f, const uint8_t *arr, size_t len, const lgfx::IFont *fallback) {
+  f.fallback = fallback;
+  f.data.set(arr, len);
+  f.ok = f.font.loadFont(&f.data);
+  if (!f.ok) Serial.println("Smooth font failed to load, using a built-in font");
+}
+void useF(SmoothFont &f, float size = 1.0f) {
+  frame.setFont(f.ok ? (const lgfx::IFont *)&f.font : f.fallback);
+  frame.setTextSize(size);
+}
 Adafruit_seesaw knob;
 seesaw_NeoPixel knobPixel(1, SS_NEOPIX, NEO_GRB + NEO_KHZ800);
 I2SClass i2s;
@@ -112,6 +127,9 @@ struct Weather {
   bool valid = false;
   float tNow = 0, feels = 0, wind = 0, hi = 0, lo = 0;
   int code = 0;
+  int isDay = 1;
+  uint8_t pop[12] = {0}, hour[12] = {0};
+  int nHours = 0;
   String sunset;          // "4:31 PM"
   String rainNote;        // "Rain likely 4 PM (70%)" or ""
   String next12;          // compact text for Claude
@@ -454,7 +472,7 @@ bool fetchWeather() {
   char url[512];
   snprintf(url, sizeof url,
            "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
-           "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m"
+           "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,is_day"
            "&hourly=temperature_2m,precipitation_probability,weather_code"
            "&daily=temperature_2m_max,temperature_2m_min,sunset"
            "&timezone=America%%2FNew_York&forecast_days=2&temperature_unit=fahrenheit&wind_speed_unit=mph",
@@ -474,6 +492,7 @@ bool fetchWeather() {
   w.tNow = d["current"]["temperature_2m"] | 0.0f;
   w.feels = d["current"]["apparent_temperature"] | 0.0f;
   w.code = d["current"]["weather_code"] | 0;
+  w.isDay = d["current"]["is_day"] | 1;
   w.wind = d["current"]["wind_speed_10m"] | 0.0f;
   w.hi = d["daily"]["temperature_2m_max"][0] | 0.0f;
   w.lo = d["daily"]["temperature_2m_min"][0] | 0.0f;
@@ -498,9 +517,10 @@ bool fetchWeather() {
     char line[64];
     snprintf(line, sizeof line, "%s %.0fF %d%% %s; ", hour12(h, 0, false).c_str(), tp, pop, wxText(code));
     next += line;
+    if (w.nHours < 12) { w.pop[w.nHours] = pop; w.hour[w.nHours] = h; w.nHours++; }
     if (w.rainNote.length() == 0 && pop >= 40 && i > start) {
       char rn[48];
-      snprintf(rn, sizeof rn, "%s likely %s (%d%%)", (code >= 71 && code <= 86) ? "Snow" : "Rain", hour12(h, 0, false).c_str(), pop);
+      snprintf(rn, sizeof rn, "%s likely %s \xC2\xB7 %d%%", (code >= 71 && code <= 86) ? "Snow" : "Rain", hour12(h, 0, false).c_str(), pop);
       w.rainNote = rn;
     }
   }
@@ -811,132 +831,241 @@ int drawWrapped(const String &text, int x, int y, int w, int lineH, int maxLines
   return y + lines * lineH;
 }
 
+// ---------------- home screen design ----------------
+const uint16_t D_BG = C(0x05070A), D_SURF = C(0x0D1218), D_SURF2 = C(0x131A24), D_LINE = C(0x1C2531);
+const uint16_t D_INK = C(0xF2F5F8), D_SUB = C(0x9AA5B4), D_DIM = C(0x5C6775), D_CLOUD = C(0xC9D2DE);
+const uint32_t R_GOOD = 0x34D399, R_WARN = 0xFBBF24, R_BAD = 0xF87171, R_INFO = 0x60A5FA, R_BG = 0x05070A, R_SURF2 = 0x131A24;
+
+uint16_t mixc(uint32_t a, uint32_t b, float t) {
+  int r = ((a >> 16) & 255) * (1 - t) + ((b >> 16) & 255) * t;
+  int g = ((a >> 8) & 255) * (1 - t) + ((b >> 8) & 255) * t;
+  int bl = (a & 255) * (1 - t) + (b & 255) * t;
+  return lgfx::color565(r, g, bl);
+}
+uint32_t zoneRgb(uint16_t ppm) { return ppm >= 1200 ? R_BAD : ppm >= 800 ? R_WARN : R_GOOD; }
+
+// gauge angle: 135 deg (lower left) .. 405 deg (lower right), 400..2000 ppm
+float gaugeAng(float ppm) { float t = (ppm - 400) / 1600.0f; t = t < 0 ? 0 : t > 1 ? 1 : t; return 135 + 270 * t; }
+
+void drawGauge(int cx, int cy, bool valid, uint16_t ppm) {
+  const int R0 = 128, R1 = 114;
+  frame.fillArc(cx, cy, R0, R1, 135, gaugeAng(800), mixc(R_BG, R_GOOD, 0.22f));
+  frame.fillArc(cx, cy, R0, R1, gaugeAng(800), gaugeAng(1200), mixc(R_BG, R_WARN, 0.22f));
+  frame.fillArc(cx, cy, R0, R1, gaugeAng(1200), 405, mixc(R_BG, R_BAD, 0.22f));
+  uint32_t z = zoneRgb(ppm);
+  if (valid) {
+    float a = gaugeAng(ppm);
+    if (ppm > 400) frame.fillArc(cx, cy, R0, R1, 135, min(a, gaugeAng(800)), C(R_GOOD));
+    if (ppm > 800) frame.fillArc(cx, cy, R0, R1, gaugeAng(800), min(a, gaugeAng(1200)), C(R_WARN));
+    if (ppm > 1200) frame.fillArc(cx, cy, R0, R1, gaugeAng(1200), a, C(R_BAD));
+    float rad = a * DEG_TO_RAD;
+    int mx = cx + 121 * cosf(rad), my = cy + 121 * sinf(rad);
+    frame.fillCircle(mx, my, 11, D_BG); frame.fillCircle(mx, my, 9, D_INK); frame.fillCircle(mx, my, 5, C(z));
+  }
+  frame.setTextDatum(textdatum_t::middle_center);
+  useF(fHuge); frame.setTextColor(valid ? D_INK : D_DIM);
+  frame.drawString(valid ? String(ppm) : String("--"), cx, cy - 6);
+  useF(fLabel); frame.setTextColor(D_SUB);
+  frame.drawString("ppm CO2", cx, cy + 42);
+  const char *label = !valid ? (haveScd ? "WARMING UP" : "NO SENSOR") : ppm >= 1200 ? "OPEN A WINDOW" : ppm >= 800 ? "GETTING STUFFY" : "FRESH";
+  useF(fMono);
+  int pw = frame.textWidth(label) + 28;
+  frame.fillRoundRect(cx - pw / 2, cy + 70, pw, 26, 13, valid ? mixc(R_BG, z, 0.18f) : D_SURF2);
+  frame.setTextColor(valid ? C(z) : D_SUB);
+  frame.drawString(label, cx, cy + 83);
+  frame.setTextColor(D_DIM);
+  frame.drawString("400", cx - 92, cy + 118);
+  frame.drawString("2000", cx + 92, cy + 118);
+}
+
+void drawCloud(int x, int y, int s, uint16_t col) {
+  frame.fillCircle(x - s * 18 / 100, y + s * 2 / 100, s * 20 / 100, col);
+  frame.fillCircle(x + s * 5 / 100, y - s * 8 / 100, s * 27 / 100, col);
+  frame.fillCircle(x + s * 26 / 100, y + s * 5 / 100, s * 18 / 100, col);
+  frame.fillRoundRect(x - s * 38 / 100, y + s * 2 / 100, s * 82 / 100, s * 21 / 100, s * 10 / 100, col);
+}
+
+// Weather pictogram centred near (x, y), about 60 px.
+void drawWxIcon(int x, int y, int code, bool day) {
+  bool clear = code <= 1, partly = code == 2;
+  bool rain = (code >= 51 && code <= 67) || (code >= 80 && code <= 82);
+  bool snow = (code >= 71 && code <= 77) || code == 85 || code == 86;
+  bool storm = code >= 95, fog = code == 45 || code == 48;
+  if (clear || partly) {
+    int sx = partly ? x - 12 : x, sy = partly ? y - 10 : y;
+    if (day) {
+      frame.fillCircle(sx, sy, 13, C(R_WARN));
+      for (int i = 0; i < 8; i++) {
+        float a = i * PI / 4;
+        frame.drawWideLine(sx + 19 * cosf(a), sy + 19 * sinf(a), sx + 25 * cosf(a), sy + 25 * sinf(a), 1.5f, C(R_WARN));
+      }
+    } else {
+      frame.fillCircle(sx, sy, 15, C(0xE8E1C8));
+      frame.fillCircle(sx + 8, sy - 6, 13, D_BG);
+    }
+    if (clear) return;
+  }
+  if (fog) { for (int i = 0; i < 4; i++) frame.fillRoundRect(x - 26 + (i % 2) * 6, y - 14 + i * 9, 46, 4, 2, D_CLOUD); return; }
+  drawCloud(x, partly ? y + 4 : y - 4, 58, D_CLOUD);
+  if (rain) for (int i = 0; i < 3; i++) frame.drawWideLine(x - 12 + i * 13, y + 22, x - 18 + i * 13, y + 34, 1.6f, C(R_INFO));
+  if (snow) for (int i = 0; i < 3; i++) frame.fillCircle(x - 13 + i * 13, y + 28 + (i % 2) * 5, 3, D_INK);
+  if (storm) frame.fillTriangle(x - 2, y + 18, x - 10, y + 34, x + 6, y + 30, C(R_WARN));
+}
+
+void drawWifiIcon(int x, int y, bool ok, bool err) {
+  uint16_t col = ok ? D_INK : D_DIM;
+  frame.fillArc(x, y, 18, 15, 225, 315, col);
+  frame.fillArc(x, y, 12, 9, 225, 315, col);
+  frame.fillCircle(x, y - 2, 3, col);
+  if (err) frame.fillCircle(x + 14, y - 16, 5, C(R_BAD));
+}
+
+void drawShapes(const Note &n, int ox, int oy, float sc) {
+  for (int i = 0; i < n.nShapes; i++) {
+    const Shape &s = n.shapes[i];
+    int x1 = ox + s.x1 * sc, y1 = oy + s.y1 * sc, x2 = ox + s.x2 * sc, y2 = oy + s.y2 * sc, x3 = ox + s.x3 * sc, y3 = oy + s.y3 * sc;
+    int r = max(1, (int)(s.r * sc));
+    int x0 = min(x1, x2), y0 = min(y1, y2), ww = abs(x2 - x1), hh = abs(y2 - y1);
+    switch (s.kind) {
+      case 0: if (s.filled) frame.fillRect(x0, y0, ww, hh, s.color); else frame.drawRect(x0, y0, ww, hh, s.color); break;
+      case 1: { int rr = min(r, min(ww, hh) / 2); if (s.filled) frame.fillRoundRect(x0, y0, ww, hh, rr, s.color); else frame.drawRoundRect(x0, y0, ww, hh, rr, s.color); } break;
+      case 2: if (s.filled) frame.fillCircle(x1, y1, r, s.color); else frame.drawCircle(x1, y1, r, s.color); break;
+      case 3: frame.drawWideLine(x1, y1, x2, y2, max(0.6f, min((int)s.r, 6) * sc / 2.0f), s.color); break;
+      case 4: if (s.filled) frame.fillTriangle(x1, y1, x2, y2, x3, y3, s.color); else frame.drawTriangle(x1, y1, x2, y2, x3, y3, s.color); break;
+    }
+  }
+}
+
+String ellipsize(const String &in, int maxW) {
+  if (frame.textWidth(in) <= maxW) return in;
+  String s = in;
+  while (s.length() > 1 && frame.textWidth(s + "...") > maxW) s.remove(s.length() - 1);
+  return s + "...";
+}
+
 void drawHome() {
   struct tm t; bool tv = timeValid(t);
   Weather w; Note n; String status;
   xSemaphoreTake(dataLock, portMAX_DELAY);
   w = weather; n = note; status = netStatus;
   xSemaphoreGive(dataLock);
+  String err = topError();
+  bool wifiOk = WiFi.status() == WL_CONNECTED;
 
-  frame.fillScreen(COL_BG);
-
-  // --- top bar ---
-  frame.setTextDatum(textdatum_t::middle_left);
-  uint16_t cc = air.valid ? co2Color(air.co2) : COL_MUTED;
-  frame.fillCircle(34, 50, 11, cc);
-  frame.setTextColor(COL_INK);
-  frame.setFont(&fonts::FreeSansBold24pt7b); frame.setTextSize(1.25f);
-  String co2s = air.valid ? String(air.co2) : String("----");
-  frame.drawString(co2s, 56, 50);
-  int x = 56 + frame.textWidth(co2s) + 12;
-  frame.setTextSize(1);
-  frame.setFont(&fonts::FreeSans9pt7b); frame.setTextColor(COL_MUTED);
-  frame.drawString("ppm CO2", x, 38);
-  frame.setFont(&fonts::FreeSansBold9pt7b); frame.setTextColor(COL_INK);
-  frame.drawString(air.valid ? co2Label(air.co2) : (haveScd ? "Warming up" : "No sensor"), x, 62);
-
-  // room temp / humidity
-  frame.setFont(&fonts::FreeSansBold12pt7b);
-  if (air.valid) {
-    String tt = String(air.tempF, 0);
-    frame.drawString(tt, 330, 36);
-    int tw = frame.textWidth(tt);
-    drawDeg(330 + tw + 5, 29, 3);
-    frame.drawString("F", 330 + tw + 11, 36);
-    frame.drawString(String(air.rh, 0) + "%", 330, 66);
-  }
-  frame.setFont(&fonts::FreeSans9pt7b); frame.setTextColor(COL_MUTED);
-  frame.drawString("room", 400, 36);
-  frame.drawString("humidity", 400, 66);
-
-  // timer chip
-  if (tRunning) {
-    frame.fillRoundRect(486, 30, 150, 40, 20, C(0x1C2532));
-    float frac = tTotalMs > 0 ? 1.0f - (float)tRemainMs / tTotalMs : 0;
-    frame.fillRect(500, 64, (int)(122 * frac), 3, COL_WARN);
-    frame.setFont(&fonts::FreeSansBold12pt7b); frame.setTextColor(tPaused ? COL_MUTED : COL_INK);
-    frame.setTextDatum(textdatum_t::middle_center);
-    frame.drawString(tPaused ? "II " + fmtMs(tRemainMs) : fmtMs(tRemainMs), 561, 48);
-    frame.setTextDatum(textdatum_t::middle_left);
+  frame.fillScreen(D_BG);
+  if (tRunning && tTotalMs > 0) {                       // hairline timer progress along the top edge
+    float frac = 1.0f - (float)tRemainMs / tTotalMs;
+    frame.fillRect(0, 0, (int)(800 * frac), 3, C(R_WARN));
   }
 
-  // clock
-  frame.setTextDatum(textdatum_t::middle_right);
-  frame.setTextColor(COL_INK);
+  // ---- CO2 gauge ----
+  drawGauge(170, 168, air.valid, air.co2);
+
+  // ---- clock + date ----
+  const int X = 344;
+  frame.setTextDatum(textdatum_t::top_left);
+  useF(fHuge); frame.setTextColor(D_INK);
   if (tv) {
     int hh = t.tm_hour % 12; if (hh == 0) hh = 12;
     char b[8]; snprintf(b, sizeof b, "%d:%02d", hh, t.tm_min);
-    frame.setFont(&fonts::FreeSansBold9pt7b); frame.setTextColor(COL_MUTED);
-    frame.drawString(t.tm_hour < 12 ? "AM" : "PM", 778, 58);
-    frame.setFont(&fonts::FreeSansBold24pt7b); frame.setTextColor(COL_INK);
-    frame.drawString(b, 746, 50);
+    frame.drawString(b, X, 22);
+    int cw = frame.textWidth(b);
+    useF(fLabel); frame.setTextColor(D_SUB);
+    frame.setTextDatum(textdatum_t::baseline_left);
+    frame.drawString(t.tm_hour < 12 ? "AM" : "PM", X + cw + 8, 96);
+    frame.setTextDatum(textdatum_t::top_left);
+    char date[40]; strftime(date, sizeof date, "%A, %B %e", &t);
+    String ds = date; ds.replace("  ", " ");
+    if (isDnd()) ds += "  \xC2\xB7  quiet hours";
+    frame.drawString(ds, X + 2, 112);
   } else {
-    frame.setFont(&fonts::FreeSans12pt7b); frame.setTextColor(COL_MUTED);
-    frame.drawString("--:--", 778, 50);
+    frame.setTextColor(D_DIM); frame.drawString("--:--", X, 22);
   }
-  frame.drawFastHLine(0, 98, 800, COL_LINE);
 
-  // --- weather strip ---
-  frame.setTextDatum(textdatum_t::middle_left);
-  frame.setFont(&fonts::FreeSans12pt7b);
-  int wx = 24;
+  // ---- status corner (tap for diagnostics) ----
+  drawWifiIcon(770, 30, wifiOk, err.length() > 0);
+
+  // ---- timer chip ----
+  if (tRunning) {
+    frame.fillRoundRect(612, 48, 172, 52, 26, D_SURF2);
+    float frac = tTotalMs > 0 ? (float)tRemainMs / tTotalMs : 0;
+    frame.fillArc(640, 74, 15, 12, 0, 360, D_LINE);
+    if (frac > 0) frame.fillArc(640, 74, 15, 12, -90, -90 + 360 * frac, tPaused ? D_DIM : C(R_WARN));
+    useF(fBig, 0.68f); frame.setTextColor(tPaused ? D_SUB : D_INK);
+    frame.setTextDatum(textdatum_t::middle_left);
+    frame.drawString(fmtMs(tRemainMs), 664, 74);
+  }
+
+  // ---- outside / inside ----
+  const int Y0 = 146;
+  frame.setTextDatum(textdatum_t::top_left);
   if (w.valid) {
-    frame.setTextColor(COL_INK);
-    String now = String(w.tNow, 0);
-    frame.drawString(now, wx, 124); wx += frame.textWidth(now) + 4;
-    drawDeg(wx + 3, 116, 3); wx += 12;
-    String rest = String(wxText(w.code)) + "  feels " + String(w.feels, 0) + "  H " + String(w.hi, 0) + " L " + String(w.lo, 0);
-    frame.drawString(rest, wx, 124); wx += frame.textWidth(rest) + 22;
-    frame.setTextColor(w.rainNote.length() ? COL_INFO : COL_MUTED);
-    String extra = w.rainNote.length() ? w.rainNote : ("Sunset " + w.sunset);
-    frame.drawString(extra, wx, 124);
+    drawWxIcon(X + 30, Y0 + 30, w.code, w.isDay);
+    useF(fBig); frame.setTextColor(D_INK);
+    frame.drawString(String(w.tNow, 0) + "\xC2\xB0", X + 76, Y0 - 2);
+    useF(fLabel); frame.setTextColor(D_INK);
+    String cond = wxText(w.code); cond.setCharAt(0, toupper(cond[0]));
+    frame.drawString(cond, X + 78, Y0 + 50);
+    useF(fMono); frame.setTextColor(D_SUB);
+    frame.drawString("feels " + String(w.feels, 0) + " \xC2\xB7 H " + String(w.hi, 0) + " L " + String(w.lo, 0), X + 78, Y0 + 72);
   } else {
-    frame.setTextColor(COL_MUTED);
-    frame.drawString("Weather loading...", wx, 124);
+    useF(fLabel); frame.setTextColor(D_DIM);
+    frame.drawString(wifiOk ? "Loading weather..." : "Weather needs Wi-Fi", X, Y0 + 20);
   }
+  frame.drawFastVLine(584, Y0 + 4, 82, D_LINE);
+  useF(fMono); frame.setTextColor(D_DIM);
+  frame.drawString("INSIDE", 600, Y0 + 4);
+  useF(fBig, 0.82f); frame.setTextColor(air.valid ? D_INK : D_DIM);
+  frame.drawString(air.valid ? String(String(air.tempF, 0) + "\xC2\xB0") : String("--"), 600, Y0 + 18);
+  useF(fLabel); frame.setTextColor(D_SUB);
+  frame.drawString(air.valid ? String(String(air.rh, 0) + "% humidity") : String(haveScd ? "warming up" : "sensor not connected"), 600, Y0 + 62);
 
-  // --- Claude panel ---
-  frame.fillRoundRect(20, 152, 760, 314, 14, COL_CARD);
-  if (n.valid) {
-    for (int i = 0; i < n.nShapes; i++) {
-      const Shape &s = n.shapes[i];
-      int ox = ART_X, oy = ART_Y;
-      switch (s.kind) {
-        case 0: { int x0 = min(s.x1, s.x2), y0 = min(s.y1, s.y2), ww = abs(s.x2 - s.x1), hh = abs(s.y2 - s.y1);
-                  if (s.filled) frame.fillRect(ox + x0, oy + y0, ww, hh, s.color); else frame.drawRect(ox + x0, oy + y0, ww, hh, s.color); } break;
-        case 1: { int x0 = min(s.x1, s.x2), y0 = min(s.y1, s.y2), ww = abs(s.x2 - s.x1), hh = abs(s.y2 - s.y1);
-                  int rr = min((int)s.r, min(ww, hh) / 2);
-                  if (s.filled) frame.fillRoundRect(ox + x0, oy + y0, ww, hh, rr, s.color); else frame.drawRoundRect(ox + x0, oy + y0, ww, hh, rr, s.color); } break;
-        case 2: if (s.filled) frame.fillCircle(ox + s.x1, oy + s.y1, s.r, s.color); else frame.drawCircle(ox + s.x1, oy + s.y1, s.r, s.color); break;
-        case 3: frame.drawWideLine(ox + s.x1, oy + s.y1, ox + s.x2, oy + s.y2, max(1, min((int)s.r, 6)) / 2.0f + 0.5f, s.color); break;
-        case 4: if (s.filled) frame.fillTriangle(ox + s.x1, oy + s.y1, ox + s.x2, oy + s.y2, ox + s.x3, oy + s.y3, s.color);
-                else frame.drawTriangle(ox + s.x1, oy + s.y1, ox + s.x2, oy + s.y2, ox + s.x3, oy + s.y3, s.color); break;
+  // ---- next 12 hours: rain chance bars ----
+  if (w.valid && w.nHours > 0) {
+    useF(fMono);
+    frame.setTextColor(D_DIM); frame.drawString("NEXT 12 H", X, Y0 + 94);
+    frame.setTextDatum(textdatum_t::top_right);
+    frame.setTextColor(w.rainNote.length() ? C(R_INFO) : D_DIM);
+    frame.drawString(w.rainNote.length() ? w.rainNote : String("No rain expected"), 784, Y0 + 94);
+    frame.setTextDatum(textdatum_t::top_left);
+    const int bw = 32, gap = 5, bh = 24, by = Y0 + 112;
+    for (int i = 0; i < w.nHours; i++) {
+      int p = w.pop[i], h = max(3, bh * p / 100), x = X + i * (bw + gap);
+      frame.fillRoundRect(x, by + bh - h, bw, h, 3, mixc(R_SURF2, R_INFO, 0.25f + 0.75f * p / 100.0f));
+      if (i % 3 == 0) {
+        int hr = w.hour[i] % 12; if (hr == 0) hr = 12;
+        frame.setTextColor(D_DIM);
+        frame.drawString(String(hr) + (w.hour[i] < 12 ? "A" : "P"), x, by + bh + 5);
       }
     }
-    uint16_t toneCol = n.tone == "alert" ? COL_BAD : n.tone == "nudge" ? COL_WARN : n.tone == "good" ? COL_GOOD : COL_INFO;
-    frame.fillRoundRect(350, 190, 6, 40, 3, toneCol);
-    frame.setTextDatum(textdatum_t::top_left);
-    frame.setTextColor(COL_INK);
-    frame.setFont(&fonts::FreeSansBold18pt7b);
-    int y = drawWrapped(n.title, 368, 188, 390, 40, 2);
-    frame.setFont(&fonts::FreeSans12pt7b); frame.setTextColor(C(0xC9D2DE));
-    drawWrapped(n.body, 368, y + 14, 390, 30, 5);
-    frame.setFont(&fonts::FreeSans9pt7b); frame.setTextColor(C(0x5F6B7A));
-    frame.setTextDatum(textdatum_t::bottom_right);
-    frame.drawString("Claude  " + n.timeLabel, 764, 456);
-  } else {
-    frame.setTextDatum(textdatum_t::middle_center);
-    frame.setFont(&fonts::FreeSans12pt7b); frame.setTextColor(COL_MUTED);
-    frame.drawString(isDnd() ? "Quiet hours - Claude is back at 7 AM" : "Claude's note will appear here", 400, 300);
   }
-  String err = topError();
+
+  // ---- Claude card ----
+  frame.fillRoundRect(16, 316, 768, 152, 20, D_SURF);
+  if (n.valid) {
+    frame.fillRoundRect(28, 328, 128, 128, 14, D_SURF2);
+    drawShapes(n, 28, 328, 128.0f / ART_W);
+    uint32_t tone = n.tone == "alert" ? R_BAD : n.tone == "nudge" ? R_WARN : n.tone == "good" ? R_GOOD : R_INFO;
+    String tag = n.tone; tag.toUpperCase();
+    frame.fillCircle(178, 346, 4, C(tone));
+    useF(fMono); frame.setTextColor(D_SUB); frame.setTextDatum(textdatum_t::middle_left);
+    frame.drawString(tag + "  \xC2\xB7  CLAUDE  \xC2\xB7  " + n.timeLabel, 188, 346);
+    frame.setTextDatum(textdatum_t::top_left);
+    useF(fTitle); frame.setTextColor(D_INK);
+    frame.drawString(ellipsize(n.title, 590), 174, 362);
+    useF(fBody); frame.setTextColor(D_SUB);
+    drawWrapped(n.body, 174, 402, 590, 26, 2);
+  } else {
+    useF(fBody); frame.setTextColor(D_DIM); frame.setTextDatum(textdatum_t::middle_center);
+    frame.drawString(isDnd() ? "Quiet hours \xC2\xB7 Claude is back at 7 AM" : "Claude's first note is on its way", 400, 392);
+  }
+  // progress or error, small, top right of the card
   if (status.length() || err.length()) {
-    frame.setTextDatum(textdatum_t::bottom_left);
-    frame.setFont(&fonts::FreeSans9pt7b);
-    frame.setTextColor(status.length() ? COL_MUTED : COL_WARN);
-    String line = status.length() ? status : err + "   (tap for details)";
-    while (line.length() > 8 && frame.textWidth(line) > 720) line.remove(line.length() - 4);
-    frame.drawString(line, 36, 456);
+    useF(fMono); frame.setTextDatum(textdatum_t::middle_right);
+    frame.setTextColor(status.length() ? D_DIM : C(R_BAD));
+    String line = status;
+    if (!line.length()) { int sp = err.indexOf(' '); line = (sp > 0 ? err.substring(0, sp) : err) + "  tap Wi-Fi icon"; }
+    frame.drawString(ellipsize(line, 260), 770, 346);
   }
 }
 
@@ -948,11 +1077,11 @@ void drawSet() {
   if (frac > 0) frame.fillArc(cx, cy, 150, 136, -90, -90 + 360.0f * frac, COL_WARN);
   frame.setTextDatum(textdatum_t::middle_center);
   frame.setTextColor(COL_INK);
-  frame.setFont(&fonts::FreeSansBold24pt7b); frame.setTextSize(2.0f);
+  useF(fHuge);
   char b[8]; snprintf(b, sizeof b, "%02d:00", setMin);
   frame.drawString(b, cx, cy - 6);
   frame.setTextSize(1);
-  frame.setFont(&fonts::FreeSans12pt7b); frame.setTextColor(COL_MUTED);
+  useF(fBody); frame.setTextColor(COL_MUTED);
   frame.drawString(setMin == 0 ? (haveKnob ? "turn or tap + to set" : "tap + or a preset") : String(setMin) + (setMin == 1 ? " minute" : " minutes"), cx, cy + 62);
   const int presets[5] = { 5, 10, 15, 25, 45 };
   for (int i = 0; i < 5; i++) {
@@ -963,18 +1092,18 @@ void drawSet() {
     frame.drawString(String(presets[i]), px, 401);
   }
   // touch buttons: minus, plus, cancel
-  frame.setFont(&fonts::FreeSansBold24pt7b);
+  useF(fBig);
   for (int i = 0; i < 2; i++) {
     int bx = i ? 630 : 170;
     frame.drawCircle(bx, cy, 40, COL_LINE); frame.drawCircle(bx, cy, 39, COL_LINE);
     frame.setTextColor(COL_INK);
     frame.drawString(i ? "+" : "-", bx, cy - 2);
   }
-  frame.setFont(&fonts::FreeSans12pt7b); frame.setTextColor(COL_MUTED);
+  useF(fBody); frame.setTextColor(COL_MUTED);
   frame.setTextDatum(textdatum_t::middle_left);
   frame.drawString("< Cancel", 28, 40);
   frame.setTextDatum(textdatum_t::middle_center);
-  frame.setFont(&fonts::FreeSans9pt7b); frame.setTextColor(COL_MUTED);
+  useF(fMono); frame.setTextColor(COL_MUTED);
   frame.drawString(haveKnob ? "Tap the dial or press the knob to start  -  Hold to cancel" : "Tap the dial to start  -  Hold to cancel", cx, 448);
 }
 
@@ -983,16 +1112,16 @@ void drawAlarm() {
   frame.fillScreen(on ? C(0xB4561F) : C(0x3A1D12));
   frame.setTextDatum(textdatum_t::middle_center);
   frame.setTextColor(COL_INK);
-  frame.setFont(&fonts::FreeSansBold24pt7b); frame.setTextSize(2.0f);
+  useF(fBig, 1.5f);
   frame.drawString("Time's up", 400, 210);
   frame.setTextSize(1);
-  frame.setFont(&fonts::FreeSans12pt7b); frame.setTextColor(C(0xFFE7D2));
+  useF(fBody); frame.setTextColor(C(0xFFE7D2));
   frame.drawString(String(tTotalMs / 60000) + " min timer  -  press the knob to stop", 400, 290);
 }
 
 void drawToast() {
   if (millis() > toastUntil) return;
-  frame.setFont(&fonts::FreeSansBold12pt7b);
+  useF(fLabel);
   int w = frame.textWidth(toastText) + 40;
   frame.fillRoundRect(400 - w / 2, 410, w, 40, 20, C(0xE8EDF3));
   frame.setTextColor(C(0x10141A));
@@ -1003,9 +1132,9 @@ void drawToast() {
 void drawDiag() {
   frame.fillScreen(COL_BG);
   frame.setTextDatum(textdatum_t::top_left);
-  frame.setFont(&fonts::FreeSansBold18pt7b); frame.setTextColor(COL_INK);
+  useF(fTitle); frame.setTextColor(COL_INK);
   frame.drawString("Diagnostics", 28, 18);
-  frame.setFont(&fonts::FreeSans9pt7b); frame.setTextColor(COL_MUTED);
+  useF(fMono); frame.setTextColor(COL_MUTED);
   frame.drawString("firmware " + String(FW_VERSION) + "   up " + String(millis() / 60000) + " min   heap " + String(ESP.getFreeHeap() / 1024) + " KB   PSRAM " + String(ESP.getFreePsram() / 1024) + " KB", 300, 30);
 
   String ew, en, et, ewe, ec, eh, eco, ek;
@@ -1044,15 +1173,15 @@ void drawDiag() {
   for (auto &r : rows) {
     bool bad = r.err.length() > 0;
     frame.fillCircle(38, y + 11, 7, bad ? COL_BAD : COL_GOOD);
-    frame.setFont(&fonts::FreeSansBold12pt7b); frame.setTextColor(COL_INK);
+    useF(fLabel); frame.setTextColor(COL_INK);
     frame.drawString(r.label, 56, y);
-    frame.setFont(&fonts::FreeSans12pt7b); frame.setTextColor(bad ? COL_WARN : COL_MUTED);
+    useF(fBody); frame.setTextColor(bad ? COL_WARN : COL_MUTED);
     String v = bad ? r.err : r.ok;
     while (v.length() > 8 && frame.textWidth(v) > 470) v.remove(v.length() - 4);
     frame.drawString(v, 310, y);
     y += 40;
   }
-  frame.setFont(&fonts::FreeSans9pt7b); frame.setTextColor(COL_MUTED);
+  useF(fMono); frame.setTextColor(COL_MUTED);
   frame.drawString("I2C devices: " + i2cFound, 28, y + 4);
   frame.setTextDatum(textdatum_t::bottom_center);
   frame.drawString("Tap anywhere to close   -   Hold 5 s for Wi-Fi / API key setup", 400, 470);
@@ -1206,7 +1335,7 @@ void onTap(int x, int y) {
   if (wakeOnly()) return;
   if (screen == ALARM) { stopAlarm(); return; }
   if (screen == DIAG) { screen = HOME; dirty = true; return; }
-  if (screen == HOME && (y > 420 || (y > 98 && y < 150))) { screen = DIAG; printDiag(); dirty = true; return; }
+  if (screen == HOME && x > 720 && y < 56) { screen = DIAG; printDiag(); dirty = true; return; }
   if (screen == SET) {
     if (inRect(x, y, 0, 0, 200, 80)) { cancelTimer(); return; }                      // Cancel
     for (int i = 0; i < 5; i++)
@@ -1217,14 +1346,14 @@ void onTap(int x, int y) {
     return;
   }
   // HOME
-  if (tRunning && inRect(x, y, 476, 20, 170, 60)) { tPaused = !tPaused; toast(tPaused ? "Paused" : "Resumed"); return; }
-  if (y < 98 && !tRunning) { screen = SET; setIdleMs = millis(); dirty = true; return; }
+  if (tRunning && inRect(x, y, 600, 40, 200, 70)) { tPaused = !tPaused; toast(tPaused ? "Paused" : "Resumed"); return; }
+  if (y < 300 && !tRunning) { screen = SET; setIdleMs = millis(); dirty = true; return; }
 }
 
 void onTouchLong(int x, int y) {
   if (wakeOnly()) return;
   if (screen == ALARM) { stopAlarm(); return; }
-  if (screen == SET || (tRunning && inRect(x, y, 476, 20, 170, 60))) cancelTimer();
+  if (screen == SET || (tRunning && inRect(x, y, 600, 40, 200, 70))) cancelTimer();
 }
 
 void pollTouch() {
@@ -1247,7 +1376,7 @@ void pollTouch() {
     tDown = false;
     if (!tLongFired) {
       // a double-tap on Claude's panel asks for a new note; everything else acts at once
-      bool onPanel = screen == HOME && screenOn && tY > 150;
+      bool onPanel = screen == HOME && screenOn && tY > 310;
       if (!onPanel) onTap(tX, tY);
       else if (tTapPending && now - tTapMs < 350) { tTapPending = false; onDoublePress(); }
       else { tTapPending = true; tTapMs = now; tTapX = tX; tTapY = tY; }
@@ -1375,17 +1504,17 @@ void startPortal() {
   frame.fillScreen(COL_BG);
   frame.setTextDatum(textdatum_t::top_left);
   frame.setTextColor(COL_INK);
-  frame.setFont(&fonts::FreeSansBold18pt7b);
+  useF(fTitle);
   frame.drawString("Set up Desk Air", 40, 40);
-  frame.setFont(&fonts::FreeSans12pt7b);
+  useF(fBody);
   frame.drawString("1. On your phone, join this Wi-Fi network:", 40, 120);
-  frame.setFont(&fonts::FreeSansBold18pt7b);
+  useF(fTitle);
   frame.drawString("DeskAir-Setup", 70, 160);
-  frame.setFont(&fonts::FreeSans12pt7b);
+  useF(fBody);
   frame.drawString("Password:", 70, 214);
-  frame.setFont(&fonts::FreeSansBold18pt7b);
+  useF(fTitle);
   frame.drawString(apPass.substring(0, 4) + " " + apPass.substring(4), 200, 206);
-  frame.setFont(&fonts::FreeSans12pt7b);
+  useF(fBody);
   frame.drawString("2. A setup page should open. If not, go to 192.168.4.1", 40, 290);
   frame.drawString("3. Enter your Wi-Fi and Claude API key, then Save.", 40, 340);
   frame.setTextColor(COL_MUTED);
@@ -1410,6 +1539,12 @@ void setup() {
 
   gfx.init();
   gfx.fillScreen(TFT_BLACK);
+  loadSmooth(fHuge, font_huge, sizeof(font_huge), &fonts::FreeSansBold24pt7b);
+  loadSmooth(fBig, font_big, sizeof(font_big), &fonts::FreeSansBold24pt7b);
+  loadSmooth(fTitle, font_title, sizeof(font_title), &fonts::FreeSansBold18pt7b);
+  loadSmooth(fBody, font_body, sizeof(font_body), &fonts::FreeSans12pt7b);
+  loadSmooth(fLabel, font_label, sizeof(font_label), &fonts::FreeSans9pt7b);
+  loadSmooth(fMono, font_mono, sizeof(font_mono), &fonts::FreeMono9pt7b);
   frame.setColorDepth(16);
   frame.setPsram(true);
   bool fbOk = frame.createSprite(800, 480);
