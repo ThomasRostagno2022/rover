@@ -920,7 +920,7 @@ void drawWifiIcon(int x, int y, bool ok, bool err) {
   if (err) frame.fillCircle(x + 14, y - 16, 5, C(R_BAD));
 }
 
-void drawShapes(const Note &n, int ox, int oy, float sc) {
+void drawShapes(const struct Note &n, int ox, int oy, float sc) {   // "struct" keeps the Arduino prototype generator happy
   for (int i = 0; i < n.nShapes; i++) {
     const Shape &s = n.shapes[i];
     int x1 = ox + s.x1 * sc, y1 = oy + s.y1 * sc, x2 = ox + s.x2 * sc, y2 = oy + s.y2 * sc, x3 = ox + s.x3 * sc, y3 = oy + s.y3 * sc;
