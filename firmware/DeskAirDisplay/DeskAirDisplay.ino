@@ -482,6 +482,7 @@ bool fetchWeather() {
   lastWeatherHttp = st;
   if (st < 0) { setErr(eNet, "N01 Can't reach the internet (" + lastHttpErr + ")"); return false; }
   setErr(eNet, "");
+  if (st >= 500) { setErr(eWeather, "E01 Weather service temporarily down (HTTP " + String(st) + "), retrying in 2 min"); return false; }
   if (st != 200) { setErr(eWeather, "E01 Weather service error (HTTP " + String(st) + ")"); return false; }
   JsonDocument d;
   if (deserializeJson(d, resp)) { setErr(eWeather, "E02 Weather reply unreadable"); return false; }
@@ -771,7 +772,8 @@ void netTask(void *) {
     uint32_t now = millis();
     if (weatherRequested) { weatherRequested = false; nextWeather = 0; }
     if (now >= nextWeather) {
-      nextWeather = now + (fetchWeather() ? WEATHER_EVERY_MS : 5UL * 60UL * 1000UL);
+      // retry sooner when the service was just busy (5xx); the last forecast stays on screen meanwhile
+      nextWeather = now + (fetchWeather() ? WEATHER_EVERY_MS : (lastWeatherHttp >= 500 ? 2UL : 5UL) * 60UL * 1000UL);
     }
 
     struct tm t;
