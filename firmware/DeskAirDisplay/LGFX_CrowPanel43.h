@@ -55,7 +55,7 @@ public:
       cfg.pin_vsync = GPIO_NUM_41;
       cfg.pin_hsync = GPIO_NUM_40;
       cfg.pin_pclk = GPIO_NUM_39;
-      cfg.freq_write = 12000000;   // Elecrow uses 16 MHz; 12 MHz leaves the memory bus more headroom with Wi-Fi on (less flicker)
+      cfg.freq_write = 16000000;   // Elecrow's tested value; 12 MHz made the panel fall back to its colour test pattern
 
       cfg.hsync_polarity = 0;
       cfg.hsync_front_porch = 8;
