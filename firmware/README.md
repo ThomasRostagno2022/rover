@@ -2,6 +2,15 @@
 
 Sketch: `DeskAirDisplay/` (open `DeskAirDisplay.ino` in the Arduino IDE).
 
+## Claude features (v1.5)
+
+- **Hourly note** (Sonnet 5.5): a short, specific note about your air, weather and timers. Double-tap Claude's panel to get a new one now.
+- **Room-air coach** (Sonnet 5.5, once a day from 8 AM): the display keeps a week of CO2 history (15-minute averages, saved across restarts). Each morning Claude reads it and posts an "AIR COACH" card with one pattern it found, and can set a reminder for later today (for example "open the window at 2:30"). It needs at least 12 hours of data first.
+- **Break ideas** (Haiku 5.5): when a timer of 10 minutes or more ends, a "BREAK" card suggests what to do with the break. At 6 PM the hourly note recaps the day's timers.
+- **Tap to ask** (Haiku 5.5): tap Claude's panel once to open four buttons: *Go out now?*, *Air the room?*, *What to wear?*, *Break or keep going?*. The answer appears in about 5 seconds. Tap or press the knob to go back; it closes by itself after a minute.
+
+Nothing runs in quiet hours (9 PM to 7 AM). Expected extra cost: well under $1 a month.
+
 ## Error codes
 
 Errors show on the bottom line of the home screen. **Tap that line (or the weather strip) to open the Diagnostics screen**, which lists every part with a green or red dot. The same report prints to the Serial Monitor (115200 baud). Hold the screen for 5 seconds to reopen the Wi-Fi / API key setup.

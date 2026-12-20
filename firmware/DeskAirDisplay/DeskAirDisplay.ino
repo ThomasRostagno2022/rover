@@ -10,8 +10,12 @@
   - A knob-driven timer with a chime.
   - Once an hour (7 AM - 9 PM ET) asks Claude for one sharp, relevant note
     plus a small drawing, and shows it in the big panel.
-  - Do-not-disturb 9 PM - 7 AM ET: screen and knob light off, no Claude calls.
-    Any touch or knob turn wakes the screen for 30 seconds.
+  - Air coach: keeps a week of CO2 readings; once a day (8 AM) Claude looks for
+    the pattern and sets a timed reminder, e.g. "open the window at 1:30".
+  - When a focus timer of 10+ minutes ends, Claude suggests the break.
+  - Tap Claude's panel to ask a quick question ("Go out now?", "Air the room?"...).
+  - Do-not-disturb 9 PM - 7 AM ET: screen and knob light off, no automatic Claude
+    calls. Any touch or knob turn wakes the screen for 30 seconds.
 
   First start (or hold the knob down while powering on): the display creates a
   Wi-Fi network called "DeskAir-Setup". Join it from your phone and enter your
@@ -54,6 +58,10 @@
 static const char *DEFAULT_MODEL = "claude-sonnet-5-5";
 static const char *CLAUDE_EFFORT = "medium";       // low | medium | high
 static const bool USE_REFUSAL_FALLBACK = true;     // server-side fallback if Claude declines
+static const char *QUICK_MODEL = "claude-haiku-5-5"; // fast + cheap: tap-to-ask answers and break ideas
+static const char *QUICK_EFFORT = "low";
+static const int COACH_HOUR = 8;                   // daily air coach runs from this hour (once a day)
+static const int BREAK_MIN_TIMER_MIN = 10;         // timers at least this long get a break suggestion
 
 static const float LAT = 40.7262f;                 // Hudson Square, Manhattan
 static const float LON = -74.0080f;
@@ -122,6 +130,13 @@ uint16_t co2Hist[HIST_N];
 int histCount = 0, histHead = 0;
 uint32_t lastHistMs = 0;
 
+// One week of CO2 as 15-minute averages, for the daily air coach. Kept in flash.
+static const int WK_Q = 96;                        // quarter hours per day
+uint16_t co2Week[7][WK_Q];                         // [weekday][quarter], 0 = no data
+int32_t co2WeekDay[7];                             // which day (day number) each row holds
+uint32_t wkSum = 0; uint16_t wkCount = 0;
+int wkRow = -1, wkQ = -1, wkCommits = 0; int32_t wkDay = -1;
+
 // --- weather ---
 struct Weather {
   bool valid = false;
@@ -147,14 +162,44 @@ static const int MAX_SHAPES = 24;
 struct Note {
   bool valid = false;
   String title, body, tone, timeLabel;
+  String source;          // "" = hourly note, "AIR COACH", "BREAK"
   Shape shapes[MAX_SHAPES];
   int nShapes = 0;
 } note;
 String recentNotes[3];
 String netStatus = "Starting...";
 
+// --- air coach ---
+String coachInsight;                               // this morning's finding, shared with the hourly note
+int coachRemindMin = -1;                           // minute of the day for the reminder, -1 = none
+int32_t coachRemindDay = -1;
+String coachRemindText;
+int32_t lastCoachDay = -1;
+uint32_t lastCoachOkMs = 0;
+
+// --- tap to ask ---
+enum AskState { ASK_MENU, ASK_WAIT, ASK_ANSWER, ASK_ERROR };
+struct AskQ { const char *label; const char *prompt; };
+const AskQ ASK_QS[4] = {
+  { "Go out now?", "Is now a good time to step outside for a walk or errand, or should I wait? Consider rain chances over the next hours, temperature, wind and daylight left." },
+  { "Air the room?", "Should I open a window to air the room now, and for how many minutes? Consider CO2 now and its trend, outside temperature, wind and rain." },
+  { "What to wear?", "What should I wear if I go out in the next couple of hours? Consider temperature, feels-like, wind and rain chances." },
+  { "Break or keep going?", "Should I take a break now or keep focusing? Consider how long I have focused today, whether a timer is running, the time of day and the room CO2." },
+};
+volatile int askState = ASK_MENU;
+int askIdx = 0;
+String askAnswer, askTone;
+uint32_t askStartMs = 0;
+
+// requests for the network task
+volatile int askRequested = -1;
+volatile int breakRequestedMin = 0;
+volatile bool coachRequested = false;
+TaskHandle_t netTaskHandle = nullptr;
+void pokeNet() { if (netTaskHandle) xTaskNotifyGive(netTaskHandle); }
+
 // --- timer ---
-enum Screen { HOME, SET, ALARM, SETUP_PORTAL, DIAG };
+enum Screen { HOME, SET, ALARM, SETUP_PORTAL, DIAG, ASK };
 Screen screen = HOME;
 int setMin = 10;
 bool tRunning = false, tPaused = false;
@@ -190,6 +235,12 @@ const uint16_t COL_INK = C(0xE8EDF3), COL_MUTED = C(0x8C97A6);
 const uint16_t COL_GOOD = C(0x3FBF7F), COL_WARN = C(0xF0A63A), COL_BAD = C(0xEF5A4C), COL_INFO = C(0x5AA7E8);
 
 bool timeValid(struct tm &t) { return getLocalTime(&t, 0) && t.tm_year > 120; }
+
+// Consecutive local day number (changes at local midnight).
+int32_t dayNumOf(const struct tm &t) {
+  struct tm c = t; c.tm_hour = 12; c.tm_min = 0; c.tm_sec = 0; c.tm_isdst = -1;
+  return (int32_t)(mktime(&c) / 86400);
+}
 
 bool isDnd() {
   struct tm t;
@@ -238,7 +289,7 @@ void setStatus(const String &s) {
 // ============================================================
 // Error codes (see firmware/README.md for the full table)
 // ============================================================
-static const char *FW_VERSION = "1.4";
+static const char *FW_VERSION = "1.5";
 String eWifi, eNet, eTime, eWeather, eClaude, eHw, eCo2, eKnob;
 int wifiReason = 0;
 int lastWeatherHttp = 0, lastClaudeHttp = 0;
@@ -365,11 +416,95 @@ void scdPoll() {
     if (histCount < HIST_N) histCount++;
     lastHistMs = millis();
   }
+  weekLog(air.co2);
   dirty = true;
 }
 uint16_t histAgo(int samplesBack) {   // 0 = newest
   if (samplesBack >= histCount) return 0;
   return co2Hist[(histHead - 1 - samplesBack + HIST_N * 2) % HIST_N];
+}
+
+// ---- week log (15-minute averages, saved to flash about once an hour) ----
+void weekSave() {
+  Preferences p;
+  if (!p.begin("deskair", false)) return;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  p.putBytes("co2wk", co2Week, sizeof co2Week);
+  p.putBytes("co2day", co2WeekDay, sizeof co2WeekDay);
+  xSemaphoreGive(dataLock);
+  p.end();
+}
+void weekLoad() {
+  memset(co2Week, 0, sizeof co2Week);
+  for (int i = 0; i < 7; i++) co2WeekDay[i] = -1;
+  Preferences p;
+  if (!p.begin("deskair", true)) return;
+  if (p.getBytesLength("co2wk") == sizeof co2Week && p.getBytesLength("co2day") == sizeof co2WeekDay) {
+    p.getBytes("co2wk", co2Week, sizeof co2Week);
+    p.getBytes("co2day", co2WeekDay, sizeof co2WeekDay);
+  }
+  lastCoachDay = p.getInt("coachday", -1);
+  p.end();
+}
+void weekCommit() {
+  if (wkCount && wkRow >= 0) {
+    xSemaphoreTake(dataLock, portMAX_DELAY);
+    if (co2WeekDay[wkRow] == wkDay) co2Week[wkRow][wkQ] = wkSum / wkCount;
+    xSemaphoreGive(dataLock);
+  }
+  wkSum = 0; wkCount = 0;
+  if (++wkCommits % 4 == 0) weekSave();
+}
+void weekLog(uint16_t ppm) {
+  struct tm t;
+  if (!timeValid(t)) return;
+  int32_t day = dayNumOf(t);
+  int row = t.tm_wday, q = t.tm_hour * 4 + t.tm_min / 15;
+  if (wkCount && (row != wkRow || q != wkQ || day != wkDay)) weekCommit();
+  if (co2WeekDay[row] != day) {                      // a new day reuses last week's row
+    xSemaphoreTake(dataLock, portMAX_DELAY);
+    memset(co2Week[row], 0, sizeof co2Week[row]);
+    co2WeekDay[row] = day;
+    xSemaphoreGive(dataLock);
+  }
+  wkRow = row; wkQ = q; wkDay = day;
+  wkSum += ppm; wkCount++;
+}
+
+// The last 7 days as text for Claude: one line per day, "HH:MM=ppm" every half hour.
+String buildWeekTable(int &halfHours) {
+  halfHours = 0;
+  struct tm t;
+  if (!timeValid(t)) return "";
+  int32_t today = dayNumOf(t);
+  uint16_t (*wk)[WK_Q] = (uint16_t (*)[WK_Q])malloc(sizeof co2Week);
+  if (!wk) return "";
+  int32_t days[7];
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  memcpy(wk, co2Week, sizeof co2Week); memcpy(days, co2WeekDay, sizeof days);
+  xSemaphoreGive(dataLock);
+  String out;
+  for (int32_t d = today - 6; d <= today; d++) {
+    int row = -1;
+    for (int r = 0; r < 7; r++) if (days[r] == d) row = r;
+    if (row < 0) continue;
+    String line; int n = 0;
+    for (int h = 0; h < 48; h++) {
+      uint16_t a = wk[row][2 * h], b = wk[row][2 * h + 1];
+      uint16_t v = (a && b) ? (a + b) / 2 : (a ? a : b);
+      if (!v) continue;
+      char buf[16]; snprintf(buf, sizeof buf, " %02d:%02d=%u", h / 2, (h % 2) * 30, v);
+      line += buf; n++;
+    }
+    if (!n) continue;
+    time_t tt = (time_t)d * 86400 + 12 * 3600;   // inside that local day
+    struct tm dt; localtime_r(&tt, &dt);
+    char label[24]; strftime(label, sizeof label, "%a %b %d", &dt);
+    out += String(label) + (d == today ? " (today so far)" : "") + ":" + line + "\n";
+    halfHours += n;
+  }
+  free(wk);
+  return out;
 }
 
 // ============================================================
@@ -579,11 +714,11 @@ static const char *NOTE_SCHEMA = R"JSON({
 // Canvas the drawing goes into (also used when drawing it).
 static const int ART_X = 34, ART_Y = 166, ART_W = 290, ART_H = 290;
 
-String buildContext() {
-  Snapshot s; Weather w; String recent[3];
+// The live data every request starts from: time, place, room air, weather, timer use.
+String buildFacts() {
+  Snapshot s; Weather w;
   xSemaphoreTake(dataLock, portMAX_DELAY);
   s = snap; w = weather;
-  for (int i = 0; i < 3; i++) recent[i] = recentNotes[i];
   xSemaphoreGive(dataLock);
 
   struct tm t; getLocalTime(&t, 0);
@@ -609,7 +744,27 @@ String buildContext() {
   } else ctx += "Weather: unavailable.\n";
   ctx += "Timers today: " + String(s.timersToday) + " finished, " + String(s.focusMin) + " minutes total.";
   if (s.tRunning) ctx += " A timer is running: " + String(s.tLeftMin) + " of " + String(s.tTotalMin) + " min left.";
-  ctx += "\nRecent panels (do not repeat):\n";
+  ctx += "\n";
+  return ctx;
+}
+
+// The hourly note's request: the facts, plus what it should not repeat.
+String buildContext() {
+  String recent[3], insight;
+  int32_t insightDay;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  for (int i = 0; i < 3; i++) recent[i] = recentNotes[i];
+  insight = coachInsight; insightDay = lastCoachDay;
+  xSemaphoreGive(dataLock);
+  struct tm t; getLocalTime(&t, 0);
+  Snapshot s;
+  xSemaphoreTake(dataLock, portMAX_DELAY); s = snap; xSemaphoreGive(dataLock);
+
+  String ctx = buildFacts();
+  if (insight.length() && insightDay == dayNumOf(t)) ctx += "This morning's air check of the past week: " + insight + "\n";
+  if (t.tm_hour == 18 && s.timersToday > 0)
+    ctx += "It is the end of the workday: make this panel a short recap of today's focus time (timers and minutes), with one suggestion for tomorrow.\n";
+  ctx += "Recent panels (do not repeat):\n";
   bool any = false;
   for (int i = 0; i < 3; i++) if (recent[i].length()) { ctx += "- " + recent[i] + "\n"; any = true; }
   if (!any) ctx += "- none yet\n";
@@ -623,36 +778,40 @@ uint16_t parseColor(const char *s) {
   return C(strtoul(s + 1, nullptr, 16));
 }
 
-bool askClaude() {
-  if (cfgKey.length() == 0) { setErr(eClaude, "C01 No Claude API key saved (hold screen 5 s for setup)"); return false; }
+static bool fallbackOk = USE_REFUSAL_FALLBACK;      // switched off if the API rejects the parameter
 
-  static bool fallbackOk = USE_REFUSAL_FALLBACK;
-  String ctx = buildContext();
+// One request to Claude whose reply must match `schema`. Returns the HTTP status
+// (200 = ok, negative = network or reply problem) and puts the reply's JSON text
+// in `json`. Errors are shown with the codes in firmware/README.md (C01-C11).
+int claudeCall(const String &model, const char *effort, int maxTokens, const char *system,
+               const char *schema, const String &user, String &json) {
+  if (cfgKey.length() == 0) { setErr(eClaude, "C01 No Claude API key saved (hold screen 5 s for setup)"); return -10; }
+  bool canFallback = !model.startsWith("claude-haiku");   // Haiku has no server-side fallback
 
   for (int attempt = 0; attempt < 2; attempt++) {
+    bool fb = canFallback && fallbackOk;
     JsonDocument req;
-    req["model"] = cfgModel;
-    req["max_tokens"] = 4000;
-    req["system"] = SYSTEM_PROMPT;
-    req["output_config"]["effort"] = CLAUDE_EFFORT;
+    req["model"] = model;
+    req["max_tokens"] = maxTokens;
+    req["system"] = system;
+    req["output_config"]["effort"] = effort;
     req["output_config"]["format"]["type"] = "json_schema";
-    req["output_config"]["format"]["schema"] = serialized(NOTE_SCHEMA);
-    if (fallbackOk) req["fallbacks"] = "default";
+    req["output_config"]["format"]["schema"] = serialized(schema);
+    if (fb) req["fallbacks"] = "default";
     JsonArray msgs = req["messages"].to<JsonArray>();
     JsonObject m = msgs.add<JsonObject>();
     m["role"] = "user";
-    m["content"] = ctx;
+    m["content"] = user;
     String body;
     serializeJson(req, body);
 
     String resp;
-    setStatus("Asking Claude...");
-    int st = httpsRequest("https://api.anthropic.com/v1/messages", true, body, cfgKey.c_str(), fallbackOk, resp);
-    Serial.printf("Claude HTTP %d, %u bytes\n", st, resp.length());
+    uint32_t t0 = millis();
+    int st = httpsRequest("https://api.anthropic.com/v1/messages", true, body, cfgKey.c_str(), fb, resp);
+    Serial.printf("Claude (%s) HTTP %d, %u bytes, %.1f s\n", model.c_str(), st, resp.length(), (millis() - t0) / 1000.0f);
     lastClaudeHttp = st;
-    setStatus("");
 
-    if (st == 400 && fallbackOk && resp.indexOf("fallback") >= 0) { fallbackOk = false; continue; }  // retry without it
+    if (st == 400 && fb && resp.indexOf("fallback") >= 0) { fallbackOk = false; continue; }  // retry without it
     if (st != 200) {
       JsonDocument e; deserializeJson(e, resp);
       String msg = e["error"]["message"] | "";
@@ -661,14 +820,14 @@ bool askClaude() {
       if (st < 0) { setErr(eNet, "N01 Can't reach the internet (" + lastHttpErr + ")"); setErr(eClaude, "C08 Claude unreachable"); }
       else if (st == 401) setErr(eClaude, "C02 API key rejected (401) - re-enter it in setup");
       else if (st == 403) setErr(eClaude, "C03 API key not allowed (403): " + hint);
-      else if (st == 404) setErr(eClaude, "C04 Model not found (404): check the model name in setup");
+      else if (st == 404) setErr(eClaude, "C04 Model not found (404): " + model);
       else if (st == 429) setErr(eClaude, "C05 Rate or spend limit reached (429), retrying later");
       else if (st == 400 && msg.indexOf("credit") >= 0) setErr(eClaude, "C11 Out of API credit - add credit in the Claude Console");
       else if (st == 400) setErr(eClaude, "C06 Request rejected (400): " + hint);
       else if (st == 529 || type == "overloaded_error") setErr(eClaude, "C07 Claude busy (" + String(st) + "), retrying later");
       else setErr(eClaude, "C07 Claude server error (" + String(st) + "), retrying later");
       Serial.println(resp.substring(0, 400));
-      return false;
+      return st;
     }
 
     JsonDocument filter;
@@ -676,51 +835,219 @@ bool askClaude() {
     filter["content"][0]["type"] = true;
     filter["content"][0]["text"] = true;
     JsonDocument d;
-    if (deserializeJson(d, resp, DeserializationOption::Filter(filter))) { setErr(eClaude, "C10 Claude reply unreadable"); return false; }
+    if (deserializeJson(d, resp, DeserializationOption::Filter(filter))) { setErr(eClaude, "C10 Claude reply unreadable"); return -12; }
     String stop = d["stop_reason"] | "";
-    if (stop == "refusal") { setErr(eClaude, "C09 Claude declined this hour's request"); return false; }
+    if (stop == "refusal") { setErr(eClaude, "C09 Claude declined this request"); return -11; }
     String text;
     for (JsonObject b : d["content"].as<JsonArray>()) {
       if (String((const char *)(b["type"] | "")) == "text") text = b["text"] | "";
     }
-    JsonDocument nd;
-    if (text.length() == 0 || deserializeJson(nd, text)) { setErr(eClaude, "C10 Claude reply was not in the expected format"); return false; }
-
-    Note n;
-    n.title = asciiOnly(nd["title"] | "");
-    n.body = asciiOnly(nd["body"] | "");
-    n.tone = nd["tone"] | "info";
-    for (JsonObject s : nd["shapes"].as<JsonArray>()) {
-      if (n.nShapes >= MAX_SHAPES) break;
-      Shape &sh = n.shapes[n.nShapes];
-      String k = s["kind"] | "";
-      sh.kind = k == "rect" ? 0 : k == "roundrect" ? 1 : k == "circle" ? 2 : k == "line" ? 3 : k == "triangle" ? 4 : 255;
-      if (sh.kind == 255) continue;
-      sh.x1 = constrain((int)(s["x1"] | 0), 0, ART_W); sh.y1 = constrain((int)(s["y1"] | 0), 0, ART_H);
-      sh.x2 = constrain((int)(s["x2"] | 0), 0, ART_W); sh.y2 = constrain((int)(s["y2"] | 0), 0, ART_H);
-      sh.x3 = constrain((int)(s["x3"] | 0), 0, ART_W); sh.y3 = constrain((int)(s["y3"] | 0), 0, ART_H);
-      sh.r = constrain((int)(s["r"] | 0), 0, ART_W / 2);
-      sh.color = parseColor(s["color"] | "#E8EDF3");
-      sh.filled = s["filled"] | true;
-      n.nShapes++;
-    }
-    struct tm t; getLocalTime(&t, 0);
-    n.timeLabel = hour12(t.tm_hour, t.tm_min, true);
-    n.valid = n.title.length() > 0;
-
-    xSemaphoreTake(dataLock, portMAX_DELAY);
-    note = n;
-    recentNotes[2] = recentNotes[1]; recentNotes[1] = recentNotes[0];
-    recentNotes[0] = n.title + " - " + n.body;
-    xSemaphoreGive(dataLock);
-    setStatus("");
+    if (text.length() == 0) { setErr(eClaude, "C10 Claude reply was empty (" + stop + ")"); return -12; }
+    json = text;
     setErr(eClaude, ""); setErr(eNet, "");
     lastClaudeOkMs = millis();
-    dirty = true;
-    Serial.printf("Note: %s | %s\n", n.title.c_str(), n.body.c_str());
-    return true;
+    return 200;
   }
-  return false;
+  return -13;
+}
+
+// Quick requests use the fast model; if the key can't use it, use the main model.
+int quickCall(const char *system, const char *schema, const String &user, String &json) {
+  int st = claudeCall(QUICK_MODEL, QUICK_EFFORT, 2000, system, schema, user, json);
+  if (st == 404) st = claudeCall(cfgModel, "low", 4000, system, schema, user, json);
+  return st;
+}
+
+// Put a note in Claude's panel (called from either core).
+void publishNote(struct Note &n) {
+  struct tm t; getLocalTime(&t, 0);
+  n.timeLabel = hour12(t.tm_hour, t.tm_min, true);
+  n.valid = n.title.length() > 0;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  note = n;
+  recentNotes[2] = recentNotes[1]; recentNotes[1] = recentNotes[0];
+  recentNotes[0] = n.title + " - " + n.body;
+  xSemaphoreGive(dataLock);
+  dirty = true;
+  Serial.printf("Note%s: %s | %s\n", n.source.length() ? (" (" + n.source + ")").c_str() : "", n.title.c_str(), n.body.c_str());
+}
+
+// ---- the hourly note ----
+bool askClaude() {
+  String json;
+  setStatus("Asking Claude...");
+  int st = claudeCall(cfgModel, CLAUDE_EFFORT, 4000, SYSTEM_PROMPT, NOTE_SCHEMA, buildContext(), json);
+  setStatus("");
+  if (st != 200) return false;
+  JsonDocument nd;
+  if (deserializeJson(nd, json)) { setErr(eClaude, "C10 Claude reply was not in the expected format"); return false; }
+
+  Note n;
+  n.title = asciiOnly(nd["title"] | "");
+  n.body = asciiOnly(nd["body"] | "");
+  n.tone = nd["tone"] | "info";
+  for (JsonObject s : nd["shapes"].as<JsonArray>()) {
+    if (n.nShapes >= MAX_SHAPES) break;
+    Shape &sh = n.shapes[n.nShapes];
+    String k = s["kind"] | "";
+    sh.kind = k == "rect" ? 0 : k == "roundrect" ? 1 : k == "circle" ? 2 : k == "line" ? 3 : k == "triangle" ? 4 : 255;
+    if (sh.kind == 255) continue;
+    sh.x1 = constrain((int)(s["x1"] | 0), 0, ART_W); sh.y1 = constrain((int)(s["y1"] | 0), 0, ART_H);
+    sh.x2 = constrain((int)(s["x2"] | 0), 0, ART_W); sh.y2 = constrain((int)(s["y2"] | 0), 0, ART_H);
+    sh.x3 = constrain((int)(s["x3"] | 0), 0, ART_W); sh.y3 = constrain((int)(s["y3"] | 0), 0, ART_H);
+    sh.r = constrain((int)(s["r"] | 0), 0, ART_W / 2);
+    sh.color = parseColor(s["color"] | "#E8EDF3");
+    sh.filled = s["filled"] | true;
+    n.nShapes++;
+  }
+  publishNote(n);
+  return n.valid;
+}
+
+// ---- 1. daily air coach ----
+static const char *COACH_PROMPT =
+  "You are the room-air coach for a small desk display in Hudson Square, Manhattan. You get up to a week of CO2 "
+  "readings from a sensor at the person's desk (half-hour averages in ppm), plus today's weather. Find the single most "
+  "useful pattern: when CO2 usually climbs past 1000-1200 ppm, how fast it rises, which days differ, and what helped "
+  "(a sudden drop usually means a window or door was opened). Turn it into one concrete, timed recommendation for "
+  "today, using real numbers from the data. Take the outside temperature and rain into account when suggesting how "
+  "long to open a window. If there is too little data or no clear pattern, say so plainly and use tone info. "
+  "Never invent readings. Plain ASCII only, no emojis, no greetings. Title: at most 32 characters. Body: at most 160 characters. "
+  "remind_at: a 24-hour time later today (HH:MM) when the person should act, or an empty string if nothing is needed. "
+  "remind_text: at most 36 characters, the reminder shown at that time, e.g. \"Open the window for 10 min\".";
+
+static const char *COACH_SCHEMA = R"JSON({
+ "type":"object","additionalProperties":false,
+ "required":["title","body","tone","remind_at","remind_text"],
+ "properties":{
+  "title":{"type":"string"},
+  "body":{"type":"string"},
+  "tone":{"type":"string","enum":["info","nudge","alert","good"]},
+  "remind_at":{"type":"string"},
+  "remind_text":{"type":"string"}}
+})JSON";
+
+// 1 = done, 0 = failed (retry later), -1 = not enough data yet
+int askCoach() {
+  int halfHours = 0;
+  String table = buildWeekTable(halfHours);
+  if (halfHours < 24) {
+    Serial.printf("Air coach: only %d half-hours of CO2 history so far, needs 24 (12 hours)\n", halfHours);
+    return -1;
+  }
+  String ctx = buildFacts();
+  ctx += "CO2 at the desk, half-hour averages in ppm (time=ppm), oldest day first:\n" + table;
+  ctx += "Write today's air-coach panel.";
+  String json;
+  setStatus("Checking the week's air...");
+  int st = claudeCall(cfgModel, CLAUDE_EFFORT, 6000, COACH_PROMPT, COACH_SCHEMA, ctx, json);
+  setStatus("");
+  if (st != 200) return 0;
+  JsonDocument d;
+  if (deserializeJson(d, json)) { setErr(eClaude, "C10 Claude reply was not in the expected format"); return 0; }
+
+  Note n;
+  n.title = asciiOnly(d["title"] | "");
+  n.body = asciiOnly(d["body"] | "");
+  n.tone = d["tone"] | "info";
+  n.source = "AIR COACH";
+  publishNote(n);
+
+  struct tm t; getLocalTime(&t, 0);
+  int32_t today = dayNumOf(t);
+  String at = d["remind_at"] | "";
+  String rt = asciiOnly(d["remind_text"] | "");
+  int hh = -1, mm = -1, mins = -1;
+  if (sscanf(at.c_str(), "%d:%d", &hh, &mm) == 2 && hh >= 0 && hh < 24 && mm >= 0 && mm < 60) mins = hh * 60 + mm;
+  bool valid = mins > t.tm_hour * 60 + t.tm_min && mins < DND_START_HOUR * 60 && rt.length() > 0;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  coachInsight = n.title + " - " + n.body;
+  coachRemindMin = valid ? mins : -1;
+  coachRemindDay = today;
+  coachRemindText = rt;
+  xSemaphoreGive(dataLock);
+  lastCoachOkMs = millis();
+  if (valid) Serial.printf("Air coach reminder set for %s: %s\n", at.c_str(), rt.c_str());
+  return 1;
+}
+
+// ---- 2. break suggestion when a focus timer ends ----
+static const char *BREAK_PROMPT =
+  "A focus timer just finished on a desk display in Hudson Square, Manhattan. Suggest what to do with the break, "
+  "grounded only in the data given: rain timing, temperature, daylight left, room CO2 and how long they have focused "
+  "today. One specific action, with a duration when useful (for example a 10-minute walk before rain at 3:40, or "
+  "opening the window for 5 minutes). No greetings, no filler, no emojis. Plain ASCII only. "
+  "Title: at most 32 characters. Body: at most 120 characters.";
+
+static const char *BREAK_SCHEMA = R"JSON({
+ "type":"object","additionalProperties":false,
+ "required":["title","body","tone"],
+ "properties":{
+  "title":{"type":"string"},
+  "body":{"type":"string"},
+  "tone":{"type":"string","enum":["info","nudge","alert","good"]}}
+})JSON";
+
+bool askBreak(int minutes) {
+  String ctx = buildFacts();
+  ctx += "A " + String(minutes) + "-minute focus timer just finished. Suggest the break.";
+  String json;
+  if (quickCall(BREAK_PROMPT, BREAK_SCHEMA, ctx, json) != 200) return false;
+  JsonDocument d;
+  if (deserializeJson(d, json)) { setErr(eClaude, "C10 Claude reply was not in the expected format"); return false; }
+  Note n;
+  n.title = asciiOnly(d["title"] | "");
+  n.body = asciiOnly(d["body"] | "");
+  n.tone = d["tone"] | "nudge";
+  n.source = "BREAK";
+  publishNote(n);
+  return n.valid;
+}
+
+// ---- 3. tap to ask ----
+static const char *ASK_PROMPT =
+  "You answer a quick question tapped on a desk display in Hudson Square, Manhattan, using only the data given "
+  "(room air, weather now and over the next hours, time, timer use). Start with the direct answer (yes, no, or what "
+  "to do), then the reason with real numbers. At most 200 characters. Plain ASCII only, no greetings, no emojis. "
+  "tone: alert if they should act now, nudge for a suggestion, good if things are fine, info otherwise.";
+
+static const char *ASK_SCHEMA = R"JSON({
+ "type":"object","additionalProperties":false,
+ "required":["answer","tone"],
+ "properties":{
+  "answer":{"type":"string"},
+  "tone":{"type":"string","enum":["info","nudge","alert","good"]}}
+})JSON";
+
+void runAsk(int idx) {
+  String ctx = buildFacts();
+  ctx += "Question: ";
+  ctx += ASK_QS[idx].prompt;
+  String json, answer, tone = "info";
+  bool ok = false;
+  if (quickCall(ASK_PROMPT, ASK_SCHEMA, ctx, json) == 200) {
+    JsonDocument d;
+    if (!deserializeJson(d, json)) {
+      answer = asciiOnly(d["answer"] | "");
+      tone = d["tone"] | "info";
+      ok = answer.length() > 0;
+    }
+    if (!ok) setErr(eClaude, "C10 Claude reply was not in the expected format");
+  }
+  if (!ok) {
+    xSemaphoreTake(dataLock, portMAX_DELAY);
+    answer = eClaude.length() ? eClaude : String("No answer - try again in a minute.");
+    xSemaphoreGive(dataLock);
+  }
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  if (askState == ASK_WAIT && askIdx == idx) {
+    askAnswer = answer; askTone = tone;
+    askState = ok ? ASK_ANSWER : ASK_ERROR;
+  }
+  xSemaphoreGive(dataLock);
+  lastInteractMs = millis();        // keep the screen on while the answer is read
+  dirty = true;
+  if (ok) Serial.printf("Answer (%s): %s\n", ASK_QS[idx].label, answer.c_str());
 }
 
 // ============================================================
@@ -776,10 +1103,33 @@ void netTask(void *) {
       nextWeather = now + (fetchWeather() ? WEATHER_EVERY_MS : (lastWeatherHttp >= 500 ? 2UL : 5UL) * 60UL * 1000UL);
     }
 
+    // things a person is waiting for come first
+    if (askRequested >= 0) { int i = askRequested; askRequested = -1; runAsk(i); }
+    if (breakRequestedMin > 0) { int m = breakRequestedMin; breakRequestedMin = 0; askBreak(m); }
+
     struct tm t;
     if (timeValid(t)) {
       int hourKey = t.tm_yday * 24 + t.tm_hour;
       bool dnd = isDnd();
+      now = millis();
+
+      // daily air coach; its panel stands in for that hour's regular note
+      int32_t today = dayNumOf(t);
+      static uint32_t coachRetryAt = 0;
+      bool coachDue = !dnd && haveScd && t.tm_hour >= COACH_HOUR && today != lastCoachDay && now >= coachRetryAt;
+      if (coachDue || coachRequested) {
+        bool forced = coachRequested;
+        coachRequested = false;
+        int r = askCoach();
+        if (r == 1) { lastClaudeHourKey = hourKey; coachRetryAt = 0; }
+        else if (r == 0) coachRetryAt = millis() + 15UL * 60UL * 1000UL;
+        if (r != 0 && !forced) {
+          lastCoachDay = today;
+          Preferences p; if (p.begin("deskair", false)) { p.putInt("coachday", today); p.end(); }
+        }
+        dirty = true;
+      }
+
       bool scheduled = !dnd && hourKey != lastClaudeHourKey && now >= claudeRetryAt;
       bool onDemand = claudeRequested;
       if (scheduled || onDemand) {
@@ -789,7 +1139,7 @@ void netTask(void *) {
         dirty = true;
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));   // wakes early when a request arrives
   }
 }
 
@@ -1046,12 +1396,13 @@ void drawHome() {
   frame.fillRoundRect(16, 316, 768, 152, 20, D_SURF);
   if (n.valid) {
     frame.fillRoundRect(28, 328, 128, 128, 14, D_SURF2);
-    drawShapes(n, 28, 328, 128.0f / ART_W);
-    uint32_t tone = n.tone == "alert" ? R_BAD : n.tone == "nudge" ? R_WARN : n.tone == "good" ? R_GOOD : R_INFO;
+    uint32_t tone = toneRgb(n.tone);
+    if (n.nShapes) drawShapes(n, 28, 328, 128.0f / ART_W);
+    else drawNoteIcon(n.source, tone, 28, 328);
     String tag = n.tone; tag.toUpperCase();
     frame.fillCircle(178, 346, 4, C(tone));
     useF(fMono); frame.setTextColor(D_SUB); frame.setTextDatum(textdatum_t::middle_left);
-    frame.drawString(tag + "  \xC2\xB7  CLAUDE  \xC2\xB7  " + n.timeLabel, 188, 346);
+    frame.drawString(tag + "  \xC2\xB7  " + (n.source.length() ? n.source : String("CLAUDE")) + "  \xC2\xB7  " + n.timeLabel, 188, 346);
     frame.setTextDatum(textdatum_t::top_left);
     useF(fTitle); frame.setTextColor(D_INK);
     frame.drawString(ellipsize(n.title, 590), 174, 362);
@@ -1061,14 +1412,104 @@ void drawHome() {
     useF(fBody); frame.setTextColor(D_DIM); frame.setTextDatum(textdatum_t::middle_center);
     frame.drawString(isDnd() ? "Quiet hours \xC2\xB7 Claude is back at 7 AM" : "Claude's first note is on its way", 400, 392);
   }
-  // progress or error, small, top right of the card
+  // progress or error, small, top right of the card; otherwise how to use it
+  useF(fMono); frame.setTextDatum(textdatum_t::middle_right);
   if (status.length() || err.length()) {
-    useF(fMono); frame.setTextDatum(textdatum_t::middle_right);
     frame.setTextColor(status.length() ? D_DIM : C(R_BAD));
     String line = status;
     if (!line.length()) { int sp = err.indexOf(' '); line = (sp > 0 ? err.substring(0, sp) : err) + "  tap Wi-Fi icon"; }
     frame.drawString(ellipsize(line, 260), 770, 346);
+  } else if (screenOn) {
+    frame.setTextColor(D_DIM);
+    frame.drawString("TAP TO ASK", 770, 346);
   }
+}
+
+uint32_t toneRgb(const String &tone) {
+  return tone == "alert" ? R_BAD : tone == "nudge" ? R_WARN : tone == "good" ? R_GOOD : R_INFO;
+}
+
+// Picture for notes that come without a drawing, in a 128 px box at (x, y).
+void drawNoteIcon(const String &source, uint32_t tone, int x, int y) {
+  if (source == "AIR COACH") {
+    // the last 3 hours of CO2 as a small chart, with the 800 / 1200 ppm lines
+    int n = min(histCount, HIST_N);
+    uint16_t hi = 1400;
+    for (int i = 0; i < n; i++) hi = max(hi, histAgo(i));
+    auto py = [&](int ppm) { return y + 112 - (int)((ppm - 400) * 96L / (hi - 400)); };
+    frame.drawFastHLine(x + 12, py(800), 104, mixc(R_SURF2, R_WARN, 0.5f));
+    frame.drawFastHLine(x + 12, py(1200), 104, mixc(R_SURF2, R_BAD, 0.5f));
+    for (int i = n - 1; i > 0; i--) {
+      uint16_t a = histAgo(i), b = histAgo(i - 1);
+      int xa = x + 12 + (n - 1 - i) * 104 / max(1, n - 1), xb = x + 12 + (n - i) * 104 / max(1, n - 1);
+      frame.drawWideLine(xa, py(max<uint16_t>(a, 400)), xb, py(max<uint16_t>(b, 400)), 1.6f, C(zoneRgb(b)));
+    }
+    if (n < 2) { frame.fillCircle(x + 64, y + 64, 22, mixc(R_SURF2, tone, 0.6f)); }
+  } else if (source == "BREAK") {
+    // a cup with steam
+    uint16_t col = C(tone);
+    frame.fillRoundRect(x + 36, y + 56, 44, 40, 8, col);
+    frame.fillRect(x + 36, y + 56, 44, 10, col);
+    frame.drawCircle(x + 86, y + 74, 11, col); frame.drawCircle(x + 86, y + 74, 10, col);
+    frame.fillRoundRect(x + 28, y + 98, 60, 6, 3, col);
+    for (int i = 0; i < 3; i++) frame.drawWideLine(x + 46 + i * 12, y + 46, x + 50 + i * 12, y + 30, 1.6f, D_SUB);
+  } else {
+    frame.fillCircle(x + 64, y + 64, 26, mixc(R_SURF2, tone, 0.6f));
+  }
+}
+
+// ---------------- tap to ask ----------------
+void askButtonRect(int i, int &bx, int &by, int &bw, int &bh) {
+  bw = 352; bh = 124;
+  bx = 36 + (i % 2) * (bw + 24);
+  by = 108 + (i / 2) * (bh + 20);
+}
+
+void drawAsk() {
+  int st; String answer, tone; int idx;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  st = askState; answer = askAnswer; tone = askTone; idx = askIdx;
+  xSemaphoreGive(dataLock);
+
+  frame.fillScreen(D_BG);
+  frame.setTextDatum(textdatum_t::middle_left);
+  useF(fBody); frame.setTextColor(D_SUB);
+  frame.drawString(st == ASK_MENU ? "< Back" : "< Close", 28, 40);
+  frame.setTextDatum(textdatum_t::middle_right);
+  useF(fMono); frame.setTextColor(D_DIM);
+  frame.drawString("ASK CLAUDE  \xC2\xB7  USES THE AIR, WEATHER AND TIME RIGHT NOW", 772, 40);
+
+  if (st == ASK_MENU) {
+    for (int i = 0; i < 4; i++) {
+      int bx, by, bw, bh; askButtonRect(i, bx, by, bw, bh);
+      frame.fillRoundRect(bx, by, bw, bh, 18, D_SURF2);
+      frame.setTextDatum(textdatum_t::middle_center);
+      useF(fTitle); frame.setTextColor(D_INK);
+      frame.drawString(ASK_QS[i].label, bx + bw / 2, by + bh / 2);
+    }
+    frame.setTextDatum(textdatum_t::middle_center);
+    useF(fMono); frame.setTextColor(D_DIM);
+    frame.drawString("Tap a question  \xC2\xB7  answers in a few seconds", 400, 438);
+    return;
+  }
+
+  // question, then the answer (or progress / error)
+  frame.setTextDatum(textdatum_t::top_left);
+  useF(fLabel); frame.setTextColor(D_SUB);
+  frame.drawString(ASK_QS[idx].label, 40, 92);
+  if (st == ASK_WAIT) {
+    int dots = (millis() / 400) % 4;
+    useF(fTitle); frame.setTextColor(D_DIM);
+    frame.drawString(String("Thinking") + String("...").substring(0, dots), 40, 130);
+    return;
+  }
+  uint32_t rgb = st == ASK_ERROR ? R_BAD : toneRgb(tone);
+  frame.fillRoundRect(40, 132, 6, 150, 3, C(rgb));
+  useF(fTitle); frame.setTextColor(st == ASK_ERROR ? D_SUB : D_INK);
+  drawWrapped(answer, 64, 130, 690, 40, 7);
+  frame.setTextDatum(textdatum_t::middle_center);
+  useF(fMono); frame.setTextColor(D_DIM);
+  frame.drawString("Tap anywhere to close", 400, 452);
 }
 
 void drawSet() {
@@ -1198,6 +1639,13 @@ void printDiag() {
   Serial.printf("  Wi-Fi status %d, last reason %d, RSSI %d, IP %s\n", (int)WiFi.status(), wifiReason, WiFi.RSSI(), WiFi.localIP().toString().c_str());
   Serial.printf("  Weather HTTP %d, Claude HTTP %d, last HTTP error: %s\n", lastWeatherHttp, lastClaudeHttp, lastHttpErr.c_str());
   Serial.println("  I2C: " + i2cFound);
+  int hh = 0; buildWeekTable(hh);
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  int rm = coachRemindMin; String rt = coachRemindText;
+  xSemaphoreGive(dataLock);
+  Serial.printf("  Air coach: %d half-hours logged, last run %s, reminder %s\n", hh,
+                lastCoachOkMs ? (String((millis() - lastCoachOkMs) / 60000) + " min ago").c_str() : "not this session",
+                rm >= 0 ? (hour12(rm / 60, rm % 60, true) + " - " + rt).c_str() : "none");
 }
 
 void render() {
@@ -1205,6 +1653,7 @@ void render() {
   else if (screen == DIAG) drawDiag();
   else if (screen == SET) drawSet();
   else if (screen == ALARM) drawAlarm();
+  else if (screen == ASK) drawAsk();
   drawToast();
   frame.pushSprite(0, 0);
   lastDrawMs = millis();
@@ -1230,6 +1679,12 @@ void startAlarm() {
   timersToday++; focusMinToday += tTotalMs / 60000;
   screen = ALARM; alarmStartMs = millis(); lastChimeMs = 0;
   lastInteractMs = millis();     // light the screen even at night
+  int mins = tTotalMs / 60000;
+  if (mins >= BREAK_MIN_TIMER_MIN && !isDnd() && cfgKey.length()) {
+    updateSnapshot();            // so Claude sees this timer in today's total
+    breakRequestedMin = mins;
+    pokeNet();
+  }
 }
 void stopAlarm() { screen = HOME; toast("Alarm stopped"); }
 
@@ -1267,7 +1722,7 @@ void onTurn(int steps) {
   uint32_t now = millis();
   int d = steps * ((now - lastStepMs < 60) ? 5 : 1);
   lastStepMs = now;
-  if (screen == ALARM) return;
+  if (screen == ALARM || screen == ASK) return;
   if (screen == HOME) {
     if (tRunning) {
       tRemainMs = max<int32_t>(1000, tRemainMs + d * 60000);
@@ -1284,6 +1739,7 @@ void onTurn(int steps) {
 void onPress() {
   if (wakeOnly()) return;
   if (screen == ALARM) { stopAlarm(); return; }
+  if (screen == ASK || screen == DIAG) { screen = HOME; dirty = true; return; }
   if (screen == SET) { startTimer(); return; }
   if (tRunning) { tPaused = !tPaused; toast(tPaused ? "Paused" : "Resumed"); return; }
   screen = SET; setIdleMs = millis(); dirty = true;
@@ -1333,11 +1789,43 @@ bool inRect(int x, int y, int x0, int y0, int w, int h) { return x >= x0 && x < 
 
 void setTimerMinutes(int m) { setMin = constrain(m, 0, 120); setIdleMs = millis(); dirty = true; }
 
+void openAsk() {
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  if (askState != ASK_WAIT) askState = ASK_MENU;     // a question still being answered stays on screen
+  xSemaphoreGive(dataLock);
+  screen = ASK; dirty = true;
+}
+
+void startAsk(int i) {
+  String problem;
+  if (WiFi.status() != WL_CONNECTED) problem = "No Wi-Fi right now. Tap the Wi-Fi icon on the home screen for details.";
+  else if (!cfgKey.length()) problem = "No Claude API key saved. Hold the home screen for 5 seconds to open setup.";
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  askIdx = i;
+  if (problem.length()) { askAnswer = problem; askState = ASK_ERROR; }
+  else { askAnswer = ""; askState = ASK_WAIT; askStartMs = millis(); }
+  xSemaphoreGive(dataLock);
+  if (!problem.length()) { askRequested = i; pokeNet(); }
+  dirty = true;
+}
+
 void onTap(int x, int y) {
   if (wakeOnly()) return;
   if (screen == ALARM) { stopAlarm(); return; }
   if (screen == DIAG) { screen = HOME; dirty = true; return; }
   if (screen == HOME && x > 720 && y < 56) { screen = DIAG; printDiag(); dirty = true; return; }
+  if (screen == ASK) {
+    if (askState == ASK_MENU) {
+      if (inRect(x, y, 0, 0, 200, 80)) { screen = HOME; dirty = true; return; }   // Back
+      for (int i = 0; i < 4; i++) {
+        int bx, by, bw, bh; askButtonRect(i, bx, by, bw, bh);
+        if (inRect(x, y, bx, by, bw, bh)) { startAsk(i); return; }
+      }
+      return;
+    }
+    screen = HOME; dirty = true;        // answer shown (or still thinking): tap closes
+    return;
+  }
   if (screen == SET) {
     if (inRect(x, y, 0, 0, 200, 80)) { cancelTimer(); return; }                      // Cancel
     for (int i = 0; i < 5; i++)
@@ -1350,6 +1838,7 @@ void onTap(int x, int y) {
   // HOME
   if (tRunning && inRect(x, y, 600, 40, 200, 70)) { tPaused = !tPaused; toast(tPaused ? "Paused" : "Resumed"); return; }
   if (y < 300 && !tRunning) { screen = SET; setIdleMs = millis(); dirty = true; return; }
+  if (y >= 310) { openAsk(); return; }   // Claude's panel
 }
 
 void onTouchLong(int x, int y) {
@@ -1403,6 +1892,40 @@ void updateScreenPower() {
     if (screenOn && air.valid) col = air.co2 >= 1200 ? 0xFF1E10 : air.co2 >= 800 ? 0xFF8C00 : 0x00C850;
     if (col != lastColor) { knobPixel.setPixelColor(0, (col >> 16) & 0xFF, (col >> 8) & 0xFF, col & 0xFF); knobPixel.show(); lastColor = col; }
   }
+}
+
+// The air coach's timed reminder ("Open the window for 10 min" at 1:30 PM).
+void checkCoachReminder() {
+  struct tm t;
+  if (!timeValid(t) || isDnd()) return;
+  int mins = t.tm_hour * 60 + t.tm_min;
+  String text; bool due = false;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  if (coachRemindMin >= 0 && coachRemindDay == dayNumOf(t) && mins >= coachRemindMin) {
+    due = true; text = coachRemindText; coachRemindMin = -1;
+  }
+  xSemaphoreGive(dataLock);
+  if (!due) return;
+  Note n;
+  n.title = text;
+  n.body = air.valid ? "From this morning's air check. CO2 is " + String(air.co2) + " ppm right now."
+                     : String("From this morning's air check.");
+  n.tone = "nudge";
+  n.source = "AIR COACH";
+  publishNote(n);
+  toast(text);
+}
+
+// Tap-to-ask housekeeping: give up on slow answers, close the screen when idle.
+void updateAsk() {
+  bool timedOut = false;
+  xSemaphoreTake(dataLock, portMAX_DELAY);
+  if (askState == ASK_WAIT && millis() - askStartMs > 90000) {
+    askState = ASK_ERROR; askAnswer = "No answer in time. Try again in a minute."; timedOut = true;
+  }
+  xSemaphoreGive(dataLock);
+  if (timedOut) dirty = true;
+  if (screen == ASK && askState != ASK_WAIT && millis() - lastInteractMs > 60000) { screen = HOME; dirty = true; }
 }
 
 void dailyReset() {
@@ -1599,7 +2122,8 @@ void setup() {
   bool holdForSetup = portalFlag || (haveKnob && !knob.digitalRead(SS_SWITCH)) || gfx.getTouch(&bootTp, 1) > 0;
   if (cfgSsid.length() == 0 || holdForSetup) { startPortal(); return; }
 
-  xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
+  weekLoad();
+  xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, &netTaskHandle, 0);
   lastInteractMs = millis();
   render();
 }
@@ -1621,6 +2145,20 @@ void handleSerial() {
       Serial.println("--- What Claude receives ---");
       Serial.println(buildContext());
       Serial.println("----------------------------");
+    } else if (line == "coach") {
+      Serial.println("Running the air coach now...");
+      coachRequested = true; pokeNet();
+    } else if (line == "week") {
+      int hh = 0; String table = buildWeekTable(hh);
+      Serial.printf("--- CO2 week log: %d half-hours ---\n", hh);
+      Serial.print(table.length() ? table : String("(empty - it fills as the sensor runs)\n"));
+    } else if (line == "break") {
+      Serial.println("Asking for a break suggestion (as if a 25-minute timer just ended)...");
+      breakRequestedMin = 25; pokeNet();
+    } else if (line.length() == 4 && line.startsWith("ask") && line[3] >= '1' && line[3] <= '4') {
+      int i = line[3] - '1';
+      Serial.printf("Asking: %s\n", ASK_QS[i].label);
+      openAsk(); startAsk(i);
     } else if (line == "weather") {
       Serial.println("Refreshing weather..."); weatherRequested = true;
     } else if (line == "diag") {
@@ -1630,7 +2168,7 @@ void handleSerial() {
     } else if (line == "reboot") {
       Serial.println("Restarting..."); delay(200); ESP.restart();
     } else {
-      Serial.println("Commands: claude, context, weather, diag, chime, reboot");
+      Serial.println("Commands: claude, context, coach, week, break, ask1-ask4, weather, diag, chime, reboot");
     }
     line = "";
   }
@@ -1650,10 +2188,11 @@ void loop() {
 
   static uint32_t lastSensor = 0, lastSnap = 0;
   uint32_t now = millis();
-  if (now - lastSensor > 1000) { lastSensor = now; scdPoll(); dailyReset(); }
+  if (now - lastSensor > 1000) { lastSensor = now; scdPoll(); dailyReset(); checkCoachReminder(); }
   if (now - lastSnap > 5000) { lastSnap = now; updateSnapshot(); }
 
   updateTimer();
+  updateAsk();
   updateScreenPower();
 
   if (screenOn) {
@@ -1669,6 +2208,7 @@ void loop() {
     uint32_t every = 0;                                  // 0 = only when dirty
     if (screen == ALARM) every = 450;
     else if (screen == HOME && tRunning && !tPaused) every = 1000;
+    else if (screen == ASK && askState == ASK_WAIT) every = 400;
     else if (screen == DIAG) every = 5000;
     if (dirty || (every && now - lastDrawMs >= every)) render();
   }

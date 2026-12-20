@@ -32,6 +32,7 @@ If upload says "Failed to connect": hold BOOT, tap RESET, release BOOT, upload a
 
 ## Serial commands (type into the monitor, Enter)
 `claude` (ask for a note now, even in quiet hours), `context` (what Claude receives), `weather`, `diag`, `chime`, `reboot`.
+v1.5 adds: `week` (print the stored CO2 history), `coach` (run the air coach now; it needs 12 h of data), `break` (ask for a break idea as if a 25-minute timer ended), `ask1` to `ask4` (the four tap-to-ask questions).
 
 ## Healthy start-up looks like
 `Board controller ok, touch ok`, `Speaker ready`, `I2C devices: 0x30 0x5D ...`, `Using Wi-Fi settings from secrets.h`, then `Weather updated`; after `claude`: `Claude HTTP 200` and `Note: ...`.
